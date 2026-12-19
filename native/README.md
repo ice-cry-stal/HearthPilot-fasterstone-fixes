@@ -194,6 +194,24 @@ native/build/matchups native/hsguru-37.2.2-20261214.tsv 100 7010000 256 > native
 
 后两个参数指定起始种子和种子数。每个种子以各半概率选择一种抽样方式，按对局量加权，或均匀抽流派后在流派内均匀抽牌表。双方按选中的方式独立抽取，允许镜像。每对牌表交换先后手各打一局，256 个种子共 512 局。重复生成和切片不改变牌表配对。
 
+### 固定我方牌组与外部牌组池
+
+`native/fixed_primary_plan.py` 从单个 JSON 牌组池（名称 -> 卡组码，独立使用不混池）生成固定我方牌组的排表和公开候选牌池。每个种子两局交换先后手，`Pairs` 每对为 `[0, 对手]`。对手在 ExIt 验证切分（`Seed % 10 == 0`）和训练切分内分别均匀平衡，并保持整个种子范围均衡。牌池中与我方同卡组码的镜像对手映射为 `[0, 0]`；`Decks` 和公开候选池只保留唯一卡组码。
+
+```sh
+python3 native/fixed_primary_plan.py --pool POOL.json --primary 备阵战士 \
+    --first 11200000 --seeds 256 --plan plan.json --population population.json
+```
+
+脚本打印各切分覆盖、最小/最大次数和验证集未覆盖对手等 JSON 摘要，并用现有排表解析器校验输出。下面 256 个种子（512 局）只用于冒烟；正式批次使用对应的扩大排表。采样时用 `--plan` 直接消费排表（不需要 TOP，也不运行 `matchups`；`native/plan_info.py` 复用 `exp/deck_pool.py` 校验排表和卡组码，并把同一份快照写入运行目录，因此该模式需要 `python3` 与仓库内的 `exp/`、`fasterstone/facts/`；默认 Top100 路径不变）。`POLICY.pt` 必须是与严格训练/审计同口径导出的严格 R12a（`exp/export_native_policy.py ... --mask-hand-age`，且 `vocab.json` 中 `mask_hand_age=true`）；通用旧包 `native/build/policy/policy.pt` 未按该口径导出时不能混用：
+
+```sh
+bash native/sample.sh --population population.json --plan plan.json \
+    native/build/policy-r12a/policy.pt data/run-11200000-smoke 8 9
+```
+
+`--plan` 只用于单模型采样。固定我方牌组的双模型评测按[独立评测](#独立评测)手动运行 `autostone-duel`：候选与基线各自驾驶排表第一副牌，对位同一冻结对手模型，同一排表交换先后手。
+
 ## 导出和对照
 
 在 Linux 上准备支持 BF16 的 CUDA GPU、CUDA Toolkit、.NET 10 SDK 和已激活的 uv 虚拟环境。使用和驱动匹配的 CUDA 版 PyTorch，并安装 [requirements.txt](../requirements.txt) 中的依赖。实测环境使用 GCC 13.3、CUDA 12.8 和 PyTorch 2.11.0+cu128。默认 `CUDA_HOME=/usr/local/cuda`。

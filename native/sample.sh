@@ -3,32 +3,58 @@ set -euo pipefail
 baseline=
 pool=native/hsguru-37.2.2-20261214.tsv
 population=
-if [[ ${1-} == --population ]]; then
-    population=$(realpath -e -- "${2:?需要公开候选牌表 JSON}")
-    shift 2
-fi
+plan=
 compress=
 duel_turn_ms=
 mulligan_only=
-if [[ ${1-} == --mulligan-only ]]; then
-    [[ ${2-} == --duel ]] || { echo "换牌专项只用于固定搜索的 --duel" >&2; exit 2; }
-    mulligan_only=1
-    shift
+while (( $# )); do
+    case ${1-} in
+        --population)
+            population=$(realpath -e -- "${2:?需要公开候选牌表 JSON}")
+            shift 2
+            ;;
+        --plan)
+            plan=$(realpath -e -- "${2:?需要排表 JSON}")
+            shift 2
+            ;;
+        --mulligan-only)
+            [[ ${2-} == --duel ]] || { echo "换牌专项只用于固定搜索的 --duel" >&2; exit 2; }
+            mulligan_only=1
+            shift
+            ;;
+        --turn-budget-ms)
+            duel_turn_ms=${2-}
+            if [[ ! $duel_turn_ms =~ ^[1-9][0-9]*$ || ${3-} != --duel ]]; then
+                echo "回合时限只用于 --duel，须提供正整数毫秒" >&2
+                exit 2
+            fi
+            shift 2
+            ;;
+        --zstd)
+            compress=1
+            shift
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+native_dir=$(dirname "$0")
+if [[ -n $plan && ${1-} == --duel ]]; then
+    echo "--plan 只用于单模型采样；双模型评测请手动运行 autostone-duel" >&2
+    exit 2
 fi
-if [[ ${1-} == --turn-budget-ms ]]; then
-    duel_turn_ms=${2-}
-    if [[ ! $duel_turn_ms =~ ^[1-9][0-9]*$ || ${3-} != --duel ]]; then
-        echo "回合时限只用于 --duel，须提供正整数毫秒" >&2
+plan_mode=
+if [[ -n $plan ]]; then
+    if (( $# >= 2 && $# <= 4 )); then
+        plan_mode=1
+        policy=$(realpath -e -- "$1")
+        shift
+    else
+        echo "用法：bash native/sample.sh [--population 公开候选.json] [--zstd] --plan 排表.json POLICY.pt 新目录 [进程数] [每进程并发]" >&2
         exit 2
     fi
-    shift 2
-fi
-if [[ ${1-} == --zstd ]]; then
-    compress=1
-    shift
-fi
-native_dir=$(dirname "$0")
-if [[ -z $compress && ${1-} == --duel ]] && (( $# >= 7 && $# <= 10 )); then
+elif [[ -z $compress && ${1-} == --duel ]] && (( $# >= 7 && $# <= 10 )); then
     # build/cpp 通常指向某次转译的产物。和两份模型一起解析，保留本次实际目标。
     mapfile -d '' -t duel_paths < <(realpath -e -z -- "$2" "$3" \
         "$native_dir/build/cpp/Experiment" "$native_dir/build/policy_server")
@@ -46,7 +72,12 @@ else
     exit 2
 fi
 run=$(realpath -m -- "$1")
-top=$2 first=$3 seeds=$4 shards=${5:-8} workers=${6:-6}
+if [[ -n $plan_mode ]]; then
+    shards=${2:-8} workers=${3:-6}
+    top=
+else
+    top=$2 first=$3 seeds=$4 shards=${5:-8} workers=${6:-6}
+fi
 for n in "$shards" "$workers"; do
     [[ $n =~ ^[1-9][0-9]*$ ]] || { echo "进程数和并发数必须为正整数" >&2; exit 2; }
 done
@@ -59,13 +90,30 @@ if [[ -n $compress ]]; then
     checker=$bin/check_matchups_zstd
     [[ -x $checker ]] || { echo "请先 make -C native build/check_matchups_zstd" >&2; exit 1; }
 fi
-mkdir -- "$run"
+if [[ -n $plan_mode ]]; then
+    mkdir -- "$run"
+    if ! plan_info=$(python3 "$PWD/native/plan_info.py" --copy-to "$run/plan.json" "$plan"); then
+        rmdir -- "$run" 2>/dev/null || true
+        exit 1
+    fi
+    if [[ ! $plan_info =~ ^[0-9]+[[:space:]][0-9]+$ ]]; then
+        rm -f -- "$run/plan.json"
+        rmdir -- "$run" 2>/dev/null || true
+        echo "无法读取排表信息" >&2
+        exit 1
+    fi
+    read -r first seeds <<< "$plan_info"
+else
+    mkdir -- "$run"
+fi
 population_arg=()
 if [[ -n $population ]]; then
     cp -- "$population" "$run/population.json"
     population_arg=("population=$run/population.json")
 fi
-"$bin/matchups" "$pool" "$top" "$first" "$seeds" > "$run/plan.json"
+if [[ -z $plan_mode ]]; then
+    "$bin/matchups" "$pool" "$top" "$first" "$seeds" > "$run/plan.json"
+fi
 first=$((10#$first))
 seeds=$((10#$seeds))
 if (( shards > seeds )); then shards=$seeds; fi
@@ -107,7 +155,7 @@ sample() {
         # 按种子切片，交换座次的两局始终放在同一个文件。
         start=$((i * seeds / shards))
         end=$(((i + 1) * seeds / shards))
-        cmd=("$engine" "$@" "${population_arg[@]}" matchups="$run/plan.json" first="$((first + start))" seeds="$((end - start))" workers="$workers")
+        cmd=("$engine" "$@" "${population_arg[@]+"${population_arg[@]}"}" matchups="$run/plan.json" first="$((first + start))" seeds="$((end - start))" workers="$workers")
         if [[ -n $compress ]]; then
             # 只把轨迹送进压缩管道，标准输出和诊断仍写原日志。
             "${cmd[@]}" out=/dev/fd/3 3>&1 > "$run/$prefix-$i.log" 2>&1 |
