@@ -1260,8 +1260,8 @@ class PowerLogTracker:
         player = self.entities.get(self.players.get(pid))
         if player is None or not player.tag("RESOURCES"):
             return None
-        return (player.itag("RESOURCES") + player.itag("TEMP_RESOURCES")
-                - player.itag("RESOURCES_USED") - player.itag("OVERLOAD_LOCKED"))
+        # RESOURCES_USED already includes the crystals locked by overload.
+        return player.itag("RESOURCES") + player.itag("TEMP_RESOURCES") - player.itag("RESOURCES_USED")
 
     def _play_blocked_by_other_option(self, entity, errors, targets):
         pid = entity.itag("CONTROLLER") or self.local_player_id or 1

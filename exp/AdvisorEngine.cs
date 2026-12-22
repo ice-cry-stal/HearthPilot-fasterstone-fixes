@@ -752,7 +752,9 @@ internal static partial class TurnValueExperiment
     {
         if (dto.MaxMana > 10) ctrl[GameTag.MAXRESOURCES] = dto.MaxMana;
         ctrl.BaseMana = Math.Clamp(dto.BaseMana, 0, Math.Max(10, dto.MaxMana));
-        ctrl.UsedMana = Math.Clamp(dto.UsedMana, 0, 30);
+        // The client's RESOURCES_USED already includes the crystals locked by overload, while
+        // Controller.RemainingMana subtracts OverloadLocked separately.
+        ctrl.UsedMana = Math.Clamp(dto.UsedMana - Math.Max(0, dto.OverloadLocked), 0, 30);
         ctrl.TemporaryMana = Math.Clamp(dto.TempMana, 0, 20);
         ctrl.OverloadOwed = Math.Max(0, dto.OverloadOwed);
         ctrl.OverloadLocked = Math.Max(0, dto.OverloadLocked);

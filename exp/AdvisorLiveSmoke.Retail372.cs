@@ -61,6 +61,7 @@ internal static partial class TurnValueExperiment
         VerifyStoredTreantAndOldGodAlias();
         VerifyCthunDruid();
         VerifyDormantLiveSync();
+        VerifyOverloadLiveSync();
         VerifyUnknownDeadMinions();
         VerifyUnknownHandMinionFallback();
         VerifyFelwoodTreantLiveProgress();
@@ -615,6 +616,18 @@ internal static partial class TurnValueExperiment
             Assert(!sleepingCrow.IsDormant && !sleepingCrow.Untouchable && sleepingCrow.CantBeTargetedBySpells
                 && sleepingCrow[GameTag.CANT_BE_TARGETED_BY_HERO_POWERS] == 1,
                 "awakened Dreadseed Crow did not restore its printed Elusive");
+        }
+
+        void VerifyOverloadLiveSync()
+        {
+            // The client counts overloaded crystals in RESOURCES_USED as well as OVERLOAD_LOCKED.
+            var request = Request("SHAMAN", []);
+            request.OwnHero.BaseMana = 5;
+            request.OwnHero.UsedMana = 4;
+            request.OwnHero.OverloadLocked = 1;
+            var game = Build(request);
+            Assert(game.Player1.RemainingMana == 1 && game.Player1.OverloadLocked == 1,
+                $"overload was charged twice ({game.Player1.RemainingMana} mana left instead of 1)");
         }
 
         void VerifyStoredTreantAndOldGodAlias()

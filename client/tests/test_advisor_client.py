@@ -519,6 +519,16 @@ class AdvisorClientTests(unittest.TestCase):
         self.assertEqual(.5, self.tracker.mulligan_wait_remaining(121.0))
         self.assertEqual(0.0, self.tracker.mulligan_wait_remaining(121.5))
 
+    def test_overload_is_not_charged_twice(self):
+        power = "GameState.DebugPrintPower() - "
+        # At turn start the client reports the overloaded crystals in both tags.
+        for line in ("TAG_CHANGE Entity=2 tag=OVERLOAD_LOCKED value=1",
+                     "TAG_CHANGE Entity=2 tag=RESOURCES_USED value=1"):
+            self.tracker.feed_line(power + line)
+        self.assertEqual(4, self.tracker._available_mana(1))
+        self.tracker.feed_line(power + "TAG_CHANGE Entity=2 tag=RESOURCES_USED value=4")
+        self.assertEqual(1, self.tracker._available_mana(1))
+
     def test_setesh_countdown_syncs_into_advise_request(self):
         power = "GameState.DebugPrintPower() - "
         self.assertEqual(0, self.tracker.build_advise_request()["ownSeteshTurns"])
