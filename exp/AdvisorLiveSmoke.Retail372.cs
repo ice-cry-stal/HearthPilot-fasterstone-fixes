@@ -71,6 +71,7 @@ internal static partial class TurnValueExperiment
         VerifyHandManaLiveProgress();
         VerifyGlobalLiveProgress();
         VerifyTargetChoiceSimulation();
+        VerifySilencedLiveSync();
 
         void VerifyAmirdrassilLiveUses()
         {
@@ -409,6 +410,22 @@ internal static partial class TurnValueExperiment
         static AutoState Encode(FairBotState state, TurnEvalCache cache = null) =>
             EncodeAutoState(state.FingerprintGame, state.FingerprintGame.Player1, state.Facts, [], new double[12],
                 0, out _, cache: cache);
+
+        void VerifySilencedLiveSync()
+        {
+            foreach (bool silenced in new[] { false, true })
+            {
+                // Taunt here stands for a keyword gained after the silence.
+                var request = Request("DRUID", []);
+                request.OwnBoard = [new LiveBoardEntityDto {
+                    EntityId = 611, CardId = "DINO_410", Attack = 0, Health = 3, Taunt = true, Silenced = silenced }];
+                var egg = Build(request).Player1.BoardZone.Single();
+                Assert(egg.IsSilenced == silenced && egg.HasDeathrattle == !silenced,
+                    $"live egg has the wrong deathrattle state (silenced={silenced})");
+                Assert(egg.HasTaunt && egg.AttackDamage == 0 && egg.Health == 3,
+                    $"live egg lost its live stats or keywords (silenced={silenced})");
+            }
+        }
 
         void VerifyUnknownDeadMinions()
         {

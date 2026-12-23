@@ -586,6 +586,15 @@ internal static partial class TurnValueExperiment
             if (minion.Zone == minion.Controller.BoardZone)
             {
                 RestoreLiveMinion(game, minion, live);
+                if (live.Silenced && live.Dormant <= 0 && !minion.IsDormant)
+                {
+                    // The SILENCED tag alone leaves deathrattles, triggers and auras active. Silence for real,
+                    // then restore the live stats and keywords, which may have been gained after the silence.
+                    try { minion.Silence(); }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    { warnings.Add($"Could not silence {live.CardId}: {ex.Message}"); }
+                    RestoreLiveMinion(game, minion, live);
+                }
                 SyncLiveDormantMinion(game, minion, live, warnings);
             }
         foreach (var (ent, _, live) in handPairs)
