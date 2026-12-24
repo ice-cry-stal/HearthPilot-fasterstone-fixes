@@ -1165,6 +1165,7 @@ class PowerLogTracker:
                 "type": m.group(4),
                 "count_max": int(m.group(5)) if m.group(5) else 3,
                 "source_card_id": "",
+                "source_entity_id": 0,
                 "entities": [],
                 "discover_layout": True,
                 "effect_card_id": "",
@@ -1186,6 +1187,9 @@ class PowerLogTracker:
             mcid = re.search(r"cardId=(\S+)", src_raw)
             if mcid:
                 self.pending_choice["source_card_id"] = normalize_card_id(mcid.group(1))
+            mseid = RE_BRACKET_ID.search(src_raw)
+            if mseid:
+                self.pending_choice["source_entity_id"] = int(mseid.group(1))
             return None
         me = RE_CHOICE_ENT.match(body)
         if not me:
@@ -1381,6 +1385,7 @@ class PowerLogTracker:
         req = self.build_advise_request()
         req["type"] = "choose"
         req["choiceSource"] = self.pending_choice.get("source_card_id", "")
+        req["choiceSourceEntityId"] = int(self.pending_choice.get("source_entity_id") or 0)
         req["choiceType"] = self.pending_choice.get("type", "GENERAL")
         req["choiceEffect"] = self.pending_choice.get("effect_card_id", "")
         opts = []

@@ -181,6 +181,7 @@ internal static partial class TurnValueExperiment
         public LiveMulliganCardDto[] Offered { get; set; } = [];
         // Discover / Choice fields
         public string ChoiceSource { get; set; }
+        public int ChoiceSourceEntityId { get; set; }
         public string ChoiceType { get; set; } = "";
         public string ChoiceEffect { get; set; } = "";
         public LiveHandCardDto[] ChoiceOptions { get; set; } = [];
@@ -1508,6 +1509,34 @@ internal static partial class TurnValueExperiment
         ApplyDarkGiftStats = !string.IsNullOrEmpty(o.DarkGiftCardId)
     };
 
+    // Adapt-style battlecries (e.g. TLC_246 远古翼手龙 / TLC_245 远古迅猛龙 / TLC_242 始生怪熊)
+    // present three UNG_999t* adaptation tokens as a GENERAL choice. Unlike Discover options these
+    // tokens are not cards added to hand — selecting one immediately attaches <token>e to the battlecry
+    // source minion on board. Treating them as Discover cards produced three nearly identical dead-card
+    // snapshots, so the pick degenerated to evaluation noise (issue #37).
+    private static bool IsAdaptChoiceOption(LiveHandCardDto opt) =>
+        opt?.CardId != null
+        && opt.CardId.StartsWith("UNG_999t", StringComparison.OrdinalIgnoreCase)
+        && TryCard(opt.CardId + "e") is { Type: CardType.ENCHANTMENT, Implemented: true };
+
+    private static bool TryResolveAdaptChoice(LiveBoardEntityDto[] ownBoard, AdvisorRequest req,
+        LiveHandCardDto[] options, out LiveBoardEntityDto source)
+    {
+        source = null;
+        if (ownBoard == null || ownBoard.Length == 0 || options == null || options.Length == 0) return false;
+        if (!options.All(IsAdaptChoiceOption)) return false;
+        if (req.ChoiceSourceEntityId > 0)
+            source = ownBoard.FirstOrDefault(b => b.EntityId == req.ChoiceSourceEntityId);
+        if (source == null && !string.IsNullOrEmpty(req.ChoiceSource))
+        {
+            var matches = ownBoard
+                .Where(b => string.Equals(b.CardId, req.ChoiceSource, StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            if (matches.Length == 1) source = matches[0];
+        }
+        return source != null;
+    }
+
     private static AdvisorRequest BuildPostChoiceRequest(AdvisorRequest req, LiveHandCardDto opt, bool isDarkGiftDiscover)
     {
         var optSim = CloneWithDarkGiftApply(opt);
@@ -2201,14 +2230,35 @@ internal static partial class TurnValueExperiment
                     }
 
                     bool isDarkGiftDiscover = string.Equals(req.ChoiceSource, "EDR_102t", StringComparison.OrdinalIgnoreCase);
+                    bool isAdaptChoice = TryResolveAdaptChoice(req.OwnBoard, req, optList, out var adaptSource);
 
                     var evals = new List<(LiveHandCardDto Opt, double TacticalVal, FairBotState EndState, bool Lethal, List<string> Warns)>();
                     for (int oi = 0; oi < optList.Length; oi++)
                     {
                         var opt = optList[oi];
                         var wOpt = new List<string>();
-                        var optReq = BuildPostChoiceRequest(req, opt, isDarkGiftDiscover);
-                        var gOpt = BuildLiveSnapshot(optReq, meta, wOpt, out _);
+                        AdvisorRequest optReq;
+                        Game gOpt;
+                        if (isAdaptChoice)
+                        {
+                            // Apply the chosen adaptation's enchantment to the source minion on board instead of
+                            // pretending the token is a card in hand. Re-applying a keyword the minion already
+                            // has (e.g. 扰魔 from 黑暗之赐 休憩饱足) is naturally a no-op in the snapshot.
+                            optReq = req;
+                            var adaptLiveIds = new Dictionary<int, int>();
+                            gOpt = BuildLiveSnapshot(optReq, meta, wOpt, out _, adaptLiveIds);
+                            int simSourceId = adaptLiveIds.FirstOrDefault(kv => kv.Value == adaptSource.EntityId).Key;
+                            if (simSourceId > 0 && gOpt.IdEntityDic.TryGetValue(simSourceId, out var simSource)
+                                && simSource is Minion adaptMinion && TryCard(opt.CardId + "e") is { } adaptBuff)
+                            {
+                                Generic.AddEnchantmentBlock(gOpt, adaptBuff, adaptMinion, adaptMinion);
+                            }
+                        }
+                        else
+                        {
+                            optReq = BuildPostChoiceRequest(req, opt, isDarkGiftDiscover);
+                            gOpt = BuildLiveSnapshot(optReq, meta, wOpt, out _);
+                        }
                         int seedC = unchecked(9173 * gOpt.Turn + optReq.OwnHand.Length * 37 + oi * 13 + 17);
                         var viewC = pilot.Options.FairViewFactory(gOpt, gOpt.Player1.PlayerId, seedC, LabDeckStyles.StyleFor(LabArchetype(primary)));
                         double tVal = 0;
