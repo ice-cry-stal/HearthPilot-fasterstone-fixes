@@ -248,9 +248,11 @@ if (args.Contains("--keywords-cfa-only"))
     return;
 }
 
+if (args.Contains("--herald-placement-only")) { HeraldPlacementProof.Run(); return; }
 if (args.Contains("--herald-only"))
 {
     HeraldProof.Run();
+    HeraldPlacementProof.Run();
     return;
 }
 
@@ -678,6 +680,7 @@ HandProgressRulesProof.Run();
 SplitEffectProof.Run("hand-progress");
 SplitEffectProof.Run("weapon-battlecry");
 HeraldProof.Run();
+HeraldPlacementProof.Run();
 CrossClassPlayabilityProof.Run(keywordOnly: false); // ~10 s for every implemented collectible: no sample mode
 ColossalProof.Run();
 FabledProof.Run();
