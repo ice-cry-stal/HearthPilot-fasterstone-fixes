@@ -73,7 +73,74 @@ internal static partial class TurnValueExperiment
         VerifyHandManaLiveProgress();
         VerifyGlobalLiveProgress();
         VerifyTargetChoiceSimulation();
+        VerifyAdaptChoiceSimulation();
         VerifySilencedLiveSync();
+
+        void VerifyAdaptChoiceSimulation()
+        {
+            const string source = "TLC_246";
+            var request = Request("PRIEST", []);
+            var minion = new LiveBoardEntityDto { EntityId = 201, CardId = source, Attack = 2, Health = 4 };
+            request.OwnBoard = [new() { EntityId = 200, CardId = source }, minion];
+            request.ChoiceSource = source;
+            request.ChoiceSourceEntityId = minion.EntityId;
+            request.ChoiceType = "GENERAL";
+            var options = request.ChoiceOptions = [Hand("UNG_999t3", 301), Hand("UNG_999t4", 302),
+                Hand("UNG_999t5", 303), Hand("UNG_999t7", 304)];
+            Assert(TryResolveAdaptChoice(request.OwnBoard, request, options, out var resolved) && resolved == minion,
+                "Adapt did not resolve the source by entity ID");
+            request.ChoiceSourceEntityId = 0;
+            Assert(!TryResolveAdaptChoice(request.OwnBoard, request, options, out _),
+                "Adapt accepted an ambiguous source card ID");
+            request.OwnBoard = [minion];
+            Assert(TryResolveAdaptChoice(request.OwnBoard, request, options, out resolved) && resolved == minion,
+                "Adapt did not resolve the unique source by card ID");
+
+            Minion Adapt(int index)
+            {
+                var warnings = new List<string>();
+                var game = BuildAdaptChoiceSnapshot(request, minion, options[index], meta, warnings);
+                Assert(warnings.Count == 0 && game.Player1.HandZone.Count == 0,
+                    $"Adapt {options[index].CardId} changed the hand or produced warnings: {string.Join("; ", warnings)}");
+                return game.Player1.BoardZone.Single();
+            }
+
+            Assert(Adapt(0) is { AttackDamage: 5, Health: 4 }, "Adapt did not grant +3 Attack");
+            Assert(Adapt(1) is { AttackDamage: 2, Health: 7 }, "Adapt did not grant +3 Health");
+            Assert(Adapt(2).CantBeTargetedBySpells, "Adapt did not grant Elusive");
+            Assert(Adapt(3).HasWindfury, "Adapt did not grant Windfury");
+            minion.Elusive = true;
+            Assert(Adapt(2) is { AttackDamage: 2, Health: 4, CantBeTargetedBySpells: true, HasWindfury: false },
+                "Reapplying Elusive changed the minion");
+            minion.Elusive = false;
+
+            // At five health, +3 Attack is exact lethal while two Windfury attacks fall short.
+            request.EnemyHero.Damage = 25;
+            int calls = 0;
+            AutoState[] samples = [];
+            var result = AutoAdvisorChoose(request, meta, null, null, new BrainOptions(), (states, _) =>
+            {
+                calls++;
+                samples = states;
+                return [0f, 1f, 0f, 0f];
+            }, "smoke", 500, System.Diagnostics.Stopwatch.StartNew());
+            Assert(calls == 1 && samples.Length == 4 && samples.All(s => s.Tokens.All(t => t.Zone != 3)),
+                "Adapt added hand tokens or evaluated the wrong number of samples");
+            for (int i = 0; i < samples.Length; i++)
+            {
+                var token = samples[i].Tokens.Single(t => t.Zone == 4 && t.CardId == source);
+                Assert(token.CompIds?.Contains(options[i].CardId + "e") == true,
+                    $"Adapt did not encode the {options[i].CardId} enchantment on the source");
+            }
+            var response = System.Text.Json.JsonSerializer.SerializeToElement(result);
+            var ranked = response.GetProperty("options");
+            Assert(ranked[0].GetProperty("cardId").GetString() == "UNG_999t3" &&
+                ranked[0].GetProperty("recommended").GetBoolean() && ranked[0].GetProperty("lethal").GetBoolean() &&
+                ranked.EnumerateArray().Count(o => o.GetProperty("lethal").GetBoolean()) == 1 &&
+                ranked[1].GetProperty("score").GetDouble() == 1,
+                $"Adapt did not prioritize exact lethal over the higher evaluation: {response}");
+            Console.WriteLine("advisor-live-smoke: Adapt choice snapshots and exact lethal passed");
+        }
 
         void VerifyAmirdrassilLiveUses()
         {

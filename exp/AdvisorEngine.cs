@@ -1537,6 +1537,21 @@ internal static partial class TurnValueExperiment
         return source != null;
     }
 
+    private static Game BuildAdaptChoiceSnapshot(AdvisorRequest req, LiveBoardEntityDto adaptSource,
+        LiveHandCardDto opt, ExperimentMeta meta, List<string> warnings)
+    {
+        var adaptLiveIds = new Dictionary<int, int>();
+        var gOpt = BuildLiveSnapshot(req, meta, warnings, out _, adaptLiveIds);
+        int simSourceId = adaptLiveIds.FirstOrDefault(kv => kv.Value == adaptSource.EntityId).Key;
+        if (simSourceId > 0 && gOpt.IdEntityDic.TryGetValue(simSourceId, out var simSource)
+            && simSource is Minion adaptMinion && TryCard(opt.CardId + "e") is { } adaptBuff)
+        {
+            Generic.AddEnchantmentBlock(gOpt, adaptBuff, adaptMinion, adaptMinion);
+            gOpt.AuraUpdate();
+        }
+        return gOpt;
+    }
+
     private static AdvisorRequest BuildPostChoiceRequest(AdvisorRequest req, LiveHandCardDto opt, bool isDarkGiftDiscover)
     {
         var optSim = CloneWithDarkGiftApply(opt);
@@ -2241,18 +2256,8 @@ internal static partial class TurnValueExperiment
                         Game gOpt;
                         if (isAdaptChoice)
                         {
-                            // Apply the chosen adaptation's enchantment to the source minion on board instead of
-                            // pretending the token is a card in hand. Re-applying a keyword the minion already
-                            // has (e.g. 扰魔 from 黑暗之赐 休憩饱足) is naturally a no-op in the snapshot.
                             optReq = req;
-                            var adaptLiveIds = new Dictionary<int, int>();
-                            gOpt = BuildLiveSnapshot(optReq, meta, wOpt, out _, adaptLiveIds);
-                            int simSourceId = adaptLiveIds.FirstOrDefault(kv => kv.Value == adaptSource.EntityId).Key;
-                            if (simSourceId > 0 && gOpt.IdEntityDic.TryGetValue(simSourceId, out var simSource)
-                                && simSource is Minion adaptMinion && TryCard(opt.CardId + "e") is { } adaptBuff)
-                            {
-                                Generic.AddEnchantmentBlock(gOpt, adaptBuff, adaptMinion, adaptMinion);
-                            }
+                            gOpt = BuildAdaptChoiceSnapshot(req, adaptSource, opt, meta, wOpt);
                         }
                         else
                         {
@@ -2293,7 +2298,8 @@ internal static partial class TurnValueExperiment
                     // or evaluating Dark Gift payoffs (whose bonus stats/keywords matter on play), run a fast next-turn probe.
                     bool allTied = evals.Count > 1 && (evals.Max(e => e.TacticalVal) - evals.Min(e => e.TacticalVal)) < 0.05;
                     var nextTurnBonus = new double[evals.Count];
-                    if (allTied || isDarkGiftDiscover)
+                    bool probeNextTurn = (allTied && !isAdaptChoice) || isDarkGiftDiscover;
+                    if (probeNextTurn)
                     {
                         for (int oi = 0; oi < evals.Count; oi++)
                         {
@@ -2324,14 +2330,14 @@ internal static partial class TurnValueExperiment
                         var ev = evals[oi];
                         double baseVal = isDarkGiftDiscover && !allTied
                             ? (0.35 * ev.TacticalVal + 0.65 * nextTurnBonus[oi])
-                            : (allTied ? nextTurnBonus[oi] : ev.TacticalVal);
+                            : (probeNextTurn ? nextTurnBonus[oi] : ev.TacticalVal);
                         double sc = baseVal;
                         if (!ev.Lethal && (reranker != null || finalistScore != null) && ev.EndState != null && evals.Count > 1)
                         {
                             double rr = finalistScore != null
                                 ? finalistScore(ExtractMetaSample(ev.EndState, req.OppPlayed, 1, primary.Label, "", ev.TacticalVal, bestReplyC, evals.Count, oi, req.Temporal12), tfBlend) * 100.0
                                 : reranker.Score(ExtractRerankSample(ev.EndState, ev.TacticalVal, bestReplyC, evals.Count, oi, req.OppPlayed, primary, poolDeckIds, brain), blend) * 100.0;
-                            sc = (allTied || isDarkGiftDiscover) ? (0.7 * baseVal + 0.3 * rr) : rr;
+                            sc = probeNextTurn ? (0.7 * baseVal + 0.3 * rr) : rr;
                         }
                         scored.Add((ev.Opt, sc, ev.TacticalVal, ev.Lethal));
                     }
