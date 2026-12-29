@@ -49,6 +49,7 @@ internal static partial class TurnValueExperiment
             "Eyemaul text should describe 2/1 Elementals");
         Console.WriteLine("advisor-live-smoke: 37.2.2 balance changes passed");
 
+        VerifyShamanDecks();
         VerifyTreasureFiend();
         VerifyArcaneSeal();
         VerifyRemnant();
@@ -779,6 +780,63 @@ internal static partial class TurnValueExperiment
                 "C'Thun Druid Arcane Seal did not grant an empty Mana Crystal");
             ResolveSummonChoice(game);
             Console.WriteLine($"advisor-live-smoke: {label} imported and simulated with 0 warnings");
+        }
+
+        void VerifyShamanDecks()
+        {
+            const string zee = "随从萨（Zee）", mug = "法术萨（Mug）";
+            foreach (string file in new[] { "standard-decks.json", "standard-decks-v3722.json",
+                "standard-decks-top50.json", "../deploy/cloud-run/decks-all.json" })
+            {
+                var decks = V7ReadDecks(V7Path(file), meta);
+                var selected = AutoRun.ReadPrimaryDecks(decks, "吉兆萨,法术萨");
+                var minions = selected[0];
+                var spells = selected[1];
+                Assert(minions.Label == zee && spells.Label == mug, $"{file}: incorrect legacy aliases");
+                VerifyPowers(spells);
+                if (file.EndsWith("decks-all.json", StringComparison.Ordinal))
+                {
+                    var alternate = AutoRun.ReadPrimaryDecks(decks, "法术萨（Mug，v3722）").Single();
+                    Assert(!alternate.Main.SequenceEqual(spells.Main), "Deployment Mug lists should be distinct");
+                    Assert(AutoRun.ReadPrimaryDecks(decks, "Zee Shaman 1").Single() == minions, "Deployment Zee alias failed");
+                    VerifyPowers(alternate);
+                }
+                Reject("吉兆萨," + zee, "duplicate");
+                Reject("随从萨", zee, mug);
+                ImportedDeck[] custom = [minions, spells, spells with { Label = "随从萨" }, minions with { Label = "法术萨" }];
+                Assert(AutoRun.ReadPrimaryDecks(custom, "随从萨,法术萨").SequenceEqual(new[] { custom[2], custom[3] }),
+                    "Explicit custom deck labels must take precedence over legacy aliases");
+
+                void VerifyPowers(ImportedDeck mugDeck)
+                {
+                    var game = ImportedDeck.CreateGame(minions, mugDeck, 260747, meta);
+                    foreach (var player in new[] { game.Player1, game.Player2 })
+                        Assert(game.Process(ChooseTask.Mulligan(player, player.Choice.Choices.ToList())), $"{file}: mulligan failed");
+                    game.MainBegin();
+                    Assert(game.Player1.Hero.HeroPower.Card.Id == "JAIL_800hp2" && game.Player2.Hero.HeroPower.Card.Id == "JAIL_800hp1",
+                        $"{file}: expected Zee and Mug starting hero powers");
+                }
+
+                void Reject(string selection, params string[] expected)
+                {
+                    try { AutoRun.ReadPrimaryDecks(decks, selection); }
+                    catch (ArgumentException error)
+                    {
+                        Assert(expected.All(part => error.Message.Contains(part, StringComparison.Ordinal)),
+                            $"{file}: unexpected error for '{selection}': {error.Message}");
+                        return;
+                    }
+                    throw new InvalidOperationException($"{file}: accepted '{selection}'");
+                }
+            }
+            var plans = new LlmPlanBundle();
+            plans.Decks["吉兆萨"] = new();
+            plans.Decks["随从萨"] = new();
+            Assert(plans.ForDeck(zee) == plans.Decks["吉兆萨"] && plans.ForDeck(mug) == null,
+                "Only unambiguous legacy plan keys may be reused");
+            plans.Decks[zee] = new();
+            Assert(plans.ForDeck(zee) == plans.Decks[zee], "Canonical plan must take precedence");
+            Console.WriteLine("advisor-live-smoke: Shaman starting powers and deck label resolution passed across four pools");
         }
 
         void VerifyTreasureFiend()

@@ -71,7 +71,7 @@ internal static partial class TurnValueExperiment
                 plan = null;
             var primary = !string.IsNullOrEmpty(req.DeckCode)
                 ? ImportedDeck.Parse(req.DeckName ?? "Custom", req.DeckCode, meta)
-                : deckByName.GetValueOrDefault(req.DeckName ?? "", decks[0]);
+                : ResolveDeck(deckByName, req.DeckName ?? "") ?? decks[0];
             if (type == "mulligan")
             {
                 var offered = req.Offered.Select(c => new MulliganCard(c.EntityId, c.CardId, c.Cost)).ToArray();

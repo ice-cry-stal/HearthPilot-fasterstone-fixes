@@ -2057,7 +2057,7 @@ internal static partial class TurnValueExperiment
 
                 ImportedDeck primary = !string.IsNullOrEmpty(req.DeckCode)
                     ? ImportedDeck.Parse(req.DeckName ?? "Custom", req.DeckCode, meta)
-                    : deckByName.GetValueOrDefault(req.DeckName ?? "防战", decks[0]);
+                    : ResolveDeck(deckByName, req.DeckName ?? "防战") ?? decks[0];
                 var pilot = BuildCleanGolden(primary, brain, searchBudget);
                 var deckPlan = llmBundle?.ForDeck(primary.Label);
                 var effSearchHook = deckPlan == null ? searchHook : (searchHook != null
