@@ -103,8 +103,7 @@ namespace SabberStoneCore.Model.Entities
 			get => base.ToBeDestroyed;
 			set
 			{
-				if (value)
-					(Game.ClearWeapons ??= new System.Collections.Generic.List<int>()).Add(Id);
+				(Game.ClearWeapons ??= new System.Collections.Generic.List<int>()).Add(Controller.Hero.Id);
 				base.ToBeDestroyed = value;
 			}
 		}
@@ -117,12 +116,7 @@ namespace SabberStoneCore.Model.Entities
 
 		public override bool HasDeathrattle
 		{
-			get
-			{
-				if (!_data.TryGetValue(GameTag.DEATHRATTLE, out int value))
-					return Card.Deathrattle;
-				return value > 0;
-			}
+			get => Card.Deathrattle;
 			set => this[GameTag.DEATHRATTLE] = value ? 1 : 0;
 		}
 	}
