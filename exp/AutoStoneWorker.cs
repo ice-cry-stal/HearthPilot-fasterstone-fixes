@@ -2466,6 +2466,34 @@ internal static partial class TurnValueExperiment
         }
     }
 
+    private const string ZeeShaman = "随从萨（Zee）", MugShaman = "法术萨（Mug）";
+    private const string LegacyZee = "吉兆萨", LegacyMug = "法术萨";
+
+    // Old plan files are keyed by display name. Never infer a plan from the ambiguous bare label.
+    private static string LegacyPlanName(string label) => label switch
+    {
+        ZeeShaman => LegacyZee,
+        MugShaman => LegacyMug,
+        _ => null
+    };
+
+    private static ImportedDeck ResolveDeck(IReadOnlyDictionary<string, ImportedDeck> decks, string name)
+    {
+        if (name == null) return null;
+        if (decks.TryGetValue(name, out var exact)) return exact;
+        if (name == "随从萨" && (decks.ContainsKey(ZeeShaman) || decks.ContainsKey(MugShaman)))
+            throw new ArgumentException($"旧名称‘随从萨’在不同牌池中对应不同构筑，请指定‘{ZeeShaman}’或‘{MugShaman}’" +
+                (decks.ContainsKey("法术萨（Mug，v3722）") ? "，部署牌池也可指定‘法术萨（Mug，v3722）’。" : "。"));
+        return name switch
+        {
+            ClockMojibakeEgg => decks.GetValueOrDefault(ClockEgg),
+            "Zee Shaman 1" when decks.ContainsKey("法术萨（Mug，v3722）") => decks.GetValueOrDefault(ZeeShaman),
+            LegacyZee => decks.GetValueOrDefault(ZeeShaman),
+            LegacyMug => decks.GetValueOrDefault(MugShaman),
+            _ => null
+        };
+    }
+
     private sealed class AutoRun
     {
         public readonly int First, Games, Workers;
@@ -2474,6 +2502,7 @@ internal static partial class TurnValueExperiment
         public readonly BrainOptions Brain;
         private readonly ImportedDeck[] primarySubset;
         private readonly MatchPlan plan;
+        public bool HasPrimarySubset => primarySubset != null;
 
         public AutoRun(Dictionary<string, string> options, int seeds, MatchPlan plan = null)
         {
@@ -2510,8 +2539,8 @@ internal static partial class TurnValueExperiment
             if (plan != null) Console.Error.WriteLine("AutoStone opponent hand age: masked");
         }
 
-        public void Play(int groupK, Action<int, int, int, int, ImportedDeck, ImportedDeck> play) =>
-            Parallel.For(0, checked(Games * groupK), new ParallelOptions { MaxDegreeOfParallelism = Workers }, i =>
+        public void Play(int groupK, Action<int, int, int, int, ImportedDeck, ImportedDeck> play, bool serial = false) =>
+            Parallel.For(0, checked(Games * groupK), new ParallelOptions { MaxDegreeOfParallelism = serial ? 1 : Workers }, i =>
             {
                 int pair = i / groupK, group = i % groupK;
                 int seed = First + pair / 2, seat = pair % 2 + 1;
@@ -2535,15 +2564,15 @@ internal static partial class TurnValueExperiment
             return (primary, opponent);
         }
 
-        private static ImportedDeck[] ReadPrimaryDecks(ImportedDeck[] decks, string selection)
+        internal static ImportedDeck[] ReadPrimaryDecks(ImportedDeck[] decks, string selection)
         {
             if (string.IsNullOrWhiteSpace(selection)) return null;
             string content = selection.StartsWith('@') ? File.ReadAllText(V7Path(selection[1..])) : selection;
             string[] names = content.TrimStart().StartsWith('[') ? JsonSerializer.Deserialize(content, WorkerJson.Default.StringArray)
                 : content.Split([',', '\r', '\n'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
             if (names is not { Length: > 0 }) throw new ArgumentException("primary_decks contains no deck names.");
-            var subset = names.Select(name => Array.Find(decks, d => d.Label == name)
-                ?? (name == ClockMojibakeEgg ? Array.Find(decks, d => d.Label == ClockEgg) : null)
+            var byName = decks.ToDictionary(d => d.Label, StringComparer.Ordinal);
+            var subset = names.Select(name => ResolveDeck(byName, name)
                 ?? throw new ArgumentException($"Unknown primary_decks deck '{name}'. Use the exact deck label.")).ToArray();
             if (subset.Distinct().Count() != subset.Length)
                 throw new ArgumentException("primary_decks contains duplicate deck names.");
@@ -2576,6 +2605,12 @@ internal static partial class TurnValueExperiment
         else options["opp_unistone"] = AutoModelPaths(V7Required(options, "opp_unistone"));
         return V7SearchOpponent(options, brain, v5 ? "medium" : "fast");
     }
+
+    // Full shipping GoldenPilot (heuristic/beam search + own mulligan; no neural/LLM members,
+    // no checkpoint). All-null ensembles route MetaPlayMatch to GoldenMulliganTask and
+    // BotDriver.DecidePilot; null Budget selects NpcCatalog.All[0].Budget on the node-budget path.
+    private static MetaPlaySettings GoldenPilotOpponentSettings()
+        => new(null, 0.0, 0.0, "off", false, null, 0.0, null, null, null);
 
     private static MetaPlaySettings CreateTruncOppSettings(string oppMode, string budgetName,
         Dictionary<string, string> options, BrainOptions brain)
@@ -2833,14 +2868,17 @@ internal static partial class TurnValueExperiment
         AutoStoneSeatPolicy other, MetaPlaySettings settings, bool record, bool recordOther = false,
         AutoAutopsyTracker autopsy = null, Action<Game, List<PlayerTask>, PlayerTask> observeDecision = null,
         Func<Game, List<PlayerTask>, bool> stopBeforeDecision = null, Action<Game> observeAfterTask = null,
-        List<AutoDecisionTime> times = null, List<int> gumbelFallbacks = null)
+        List<AutoDecisionTime> times = null, List<int> gumbelFallbacks = null, bool goldenLearner = false)
     {
         if (settings != null)
         {
             var (deck1, deck2) = seat == 1 ? (primary, opponent) : (opponent, primary);
-            var match = MetaPlayMatch(deck1, deck2, seed, run.Meta, seat == 1 ? null : settings,
-                seat == 1 ? settings : null, 0, 0, false, false, run.Brain,
-                (game, _, legal) => learner.Choose(game, legal, record), seat,
+            int settingsSeat = goldenLearner ? seat : 3 - seat;
+            int externalSeat = goldenLearner ? 3 - seat : seat;
+            var match = MetaPlayMatch(deck1, deck2, seed, run.Meta, settingsSeat == 1 ? settings : null,
+                settingsSeat == 1 ? null : settings, 0, 0, false, false, run.Brain,
+                (game, _, legal) => goldenLearner ? other.Choose(game, legal, false) : learner.Choose(game, legal, record),
+                externalSeat,
                 (game, legal, task) =>
                 {
                     var missed = trace.BeforeEndTurn(game, legal, task);
@@ -2853,7 +2891,8 @@ internal static partial class TurnValueExperiment
                     trace.AfterTask(game);
                     autopsy?.AfterTask(game);
                     observeAfterTask?.Invoke(game);
-                }, allowSearchFallback: false, stopBeforeDecision: stopBeforeDecision);
+                }, observeCandidates: goldenLearner ? trace.Candidates : null,
+                allowSearchFallback: false, stopBeforeDecision: stopBeforeDecision);
             return (match.Winner, match.Turns);
         }
 
@@ -2905,13 +2944,19 @@ internal static partial class TurnValueExperiment
         var run = new AutoRun(options, seeds: 1, plan: MatchPlan.Read(options));
         var v63 = AutoV63Context.Create(search, run.Brain);
         var truncOpp = AutoTruncOppContext.Create(search, options, run);
-        using var model = new AutoStoneGpuClient(V7Required(options, "model"));
+        string modelSpec = V7Required(options, "model");
+        bool goldenLearner = modelSpec.Equals("goldenpilot", StringComparison.OrdinalIgnoreCase);
+        using var model = goldenLearner ? null : new AutoStoneGpuClient(modelSpec);
         bool v5 = spec.Equals("v5", StringComparison.OrdinalIgnoreCase);
         bool v6 = spec.Equals("v6fast", StringComparison.OrdinalIgnoreCase);
-        var settings = v5 || v6 ? AutoOpponentSettings(options, run.Brain, v5) : null;
+        if (goldenLearner && (self || v5 || v6))
+            throw new ArgumentException("goldenpilot learner requires an external opponent policy in opp_model.");
+        var settings = goldenLearner ? GoldenPilotOpponentSettings()
+            : v5 || v6 ? AutoOpponentSettings(options, run.Brain, v5) : null;
         if (search.DeterministicSearch && settings?.MctsCfg is { } mcts) mcts.MaxMs = 0;
-        using var otherModel = self || settings != null ? null : new AutoStoneGpuClient(spec);
-        search.RequireClockHead(model);
+        using var otherModel = goldenLearner ? new AutoStoneGpuClient(spec)
+            : self || settings != null ? null : new AutoStoneGpuClient(spec);
+        if (model != null) search.RequireClockHead(model);
         if (otherModel != null) search.RequireClockHead(otherModel);
         var pbrs = options.TryGetValue("pbrs_unistone", out var pbrsSpec)
             ? UniStoneEnsemble.Load(AutoModelPaths(pbrsSpec)) : null;
@@ -2927,12 +2972,12 @@ internal static partial class TurnValueExperiment
             {
                 var (deck1, deck2) = seat == 1 ? (primary, opponent) : (opponent, primary);
                 var trace = new AutoMatchTrace(seed, deck1, deck2, run.Brain, captureOpening: true, privileged, pbrs);
-                var learner = new AutoStoneSeatPolicy(model, seed, seat, primary, temp, lethalMs, search, trace, group, mullDraws,
+                var learner = goldenLearner ? null : new AutoStoneSeatPolicy(model, seed, seat, primary, temp, lethalMs, search, trace, group, mullDraws,
                     v63, truncOpp: truncOpp);
-                var other = settings != null ? null : new AutoStoneSeatPolicy(otherModel ?? model, seed, 3 - seat, opponent,
+                var other = settings != null && !goldenLearner ? null : new AutoStoneSeatPolicy(otherModel ?? model, seed, 3 - seat, opponent,
                     temp, lethalMs, otherSearch, trace, group, mullDraws, v63, truncOpp: truncOpp);
                 var (winner, turns) = AutoPlayMatch(run, seed, seat, primary, opponent, trace, learner, other, settings,
-                    record: true, recordOther: self);
+                    record: true, recordOther: self, goldenLearner: goldenLearner);
                 trace.WriteGumbelFailures(Console.Error, seat, group);
                 AutoWrite(output, new AutoRolloutGame(seed, seat, group, primary.Label, opponent.Label, winner, turns,
                     trace.Openings, trace.EotSamples.ToArray(), trace.Steps.ToArray(), trace.Log(1).All(), trace.Log(2).All(),
@@ -2944,7 +2989,7 @@ internal static partial class TurnValueExperiment
                 Interlocked.Add(ref turnsSeat2, trace.TurnsSeat2);
                 Interlocked.Add(ref missedFreeDamageSeat1, trace.MissedFreeDamageSeat1);
                 Interlocked.Add(ref missedFreeDamageSeat2, trace.MissedFreeDamageSeat2);
-                rootCoverage[index] = Math.Max(learner.MaxDistinctSearchRoots, other?.MaxDistinctSearchRoots ?? 0);
+                rootCoverage[index] = Math.Max(learner?.MaxDistinctSearchRoots ?? 0, other?.MaxDistinctSearchRoots ?? 0);
             }
             catch (Exception error) when (error is not OutOfMemoryException)
             {
@@ -2973,13 +3018,15 @@ internal static partial class TurnValueExperiment
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] int ScheduledTurnMs = 0,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] AutoMulliganTrial MulliganTrial = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? OpponentSteps = null,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] List<int> GumbelFallbacks = null);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] List<int> GumbelFallbacks = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? DeckSwap = null);
 
     public static int AutoStoneDuel(string[] args) => AutoStoneDuelCore(args, mineHpProbe: false);
 
     private static int AutoStoneDuelCore(string[] args, bool mineHpProbe)
     {
         var options = V7Options(args);
+        bool swapDecks = SrbFlag(options, "swap_decks", false);
         string outPath = mineHpProbe ? V7Required(options, "out") : options.GetValueOrDefault("out", "games.jsonl");
         string turnLogPath = options.GetValueOrDefault("turn_log");
         bool logTurns = !string.IsNullOrWhiteSpace(turnLogPath);
@@ -3004,6 +3051,9 @@ internal static partial class TurnValueExperiment
             if (search.ExplainLog.Length > 0) AutopsyCheckOutputPaths(search.ExplainLog, search.EvDiagLog);
         }
         var run = new AutoRun(options, seeds: 50, plan: MatchPlan.Read(options));
+        if (swapDecks && (mineHpProbe || run.HasPrimarySubset))
+            throw new ArgumentException("swap_decks=1 cannot be combined with primary_deck, primary_decks or autostone-hp-probe-mine.");
+        int totalGames = checked(run.Games * (swapDecks ? 2 : 1));
         var v63 = AutoV63Context.Create(search, run.Brain);
         var truncOpp = AutoTruncOppContext.Create(search, options, run);
         int lethalMs = V7Int(options, "lethal_ms", 15);
@@ -3035,14 +3085,19 @@ internal static partial class TurnValueExperiment
             EvDiagLog = "",
         };
         if (opponentModel != null) opponentSearch.RequireClockHead(opponentModel);
+        // GPU batch size can change close decisions in a deterministic self-comparison.
+        bool isolateMirror = swapDecks && search.DeterministicSearch && opponentModel != null && search == opponentSearch
+            && (options["model"] == opponentSpec || SrbFlag(options, "mirror_isolate", false));
         var writers = logTurns ? AutopsyOpenOutputs(outPath, turnLogPath) : (V7Output(outPath), null);
         using var output = writers.Item1;
         using var turnOutput = writers.Item2;
-        var results = new AutoDuelGame[run.Games];
+        var results = new AutoDuelGame[totalGames];
         int probeCount = 0;
         var timer = Stopwatch.StartNew();
-        run.Play(1, (index, seed, seat, _, primary, opponent) =>
+        run.Play(swapDecks ? 2 : 1, (index, seed, seat, deckSwap, rawPrimary, rawOpponent) =>
         {
+            // Keep both policies in group 0 so each physical seat replays the same RNG in its mirror.
+            var (primary, opponent) = deckSwap == 1 ? (rawOpponent, rawPrimary) : (rawPrimary, rawOpponent);
             var (deck1, deck2) = seat == 1 ? (primary, opponent) : (opponent, primary);
             var trace = new AutoMatchTrace(seed, deck1, deck2, run.Brain, captureOpening: false, privileged: false);
             // 换牌专项中，候选只负责一方起手。此后的双方都按基线决策。
@@ -3085,7 +3140,8 @@ internal static partial class TurnValueExperiment
                 AutoLatency(learner.MaxDecisionTicks, learner.DecisionCount > 0 ? 1 : 0),
                 AutoLatency(learner.MaxTurnTicks, learner.TimedTurns > 0 ? 1 : 0),
                 AutoLatency(learner.DecisionTicks, learner.TimedTurns), learner.TimedTurns, errorMessage,
-                trace.TurnsSeat1, trace.TurnsSeat2, trace.MissedFreeDamageSeat1, trace.MissedFreeDamageSeat2, trace.FirstSeat);
+                trace.TurnsSeat1, trace.TurnsSeat2, trace.MissedFreeDamageSeat1, trace.MissedFreeDamageSeat2, trace.FirstSeat,
+                DeckSwap: swapDecks ? deckSwap : null);
             results[index] = result;
             if (!mineHpProbe) AutoWrite(output, result with
                 { DecisionTimes = times, OpponentSteps = opponentSteps, ScheduledTurnMs = duelTurnMs, MulliganTrial = opening,
@@ -3104,21 +3160,22 @@ internal static partial class TurnValueExperiment
                 }
                 return false;
             }
-        });
+        }, serial: isolateMirror);
         var valid = results.Where(g => g.Winner >= 0).ToArray();
         if (mineHpProbe)
         {
             Console.WriteLine(JsonSerializer.Serialize(new
             {
-                games = run.Games, valid = valid.Length, errors = run.Games - valid.Length,
+                games = results.Length, valid = valid.Length, errors = results.Length - valid.Length,
                 probes = probeCount, seconds = timer.Elapsed.TotalSeconds
             }));
-            return valid.Length == run.Games ? 0 : 1;
+            return valid.Length == results.Length ? 0 : 1;
         }
         var stats = Count(valid);
         Console.WriteLine(JsonSerializer.Serialize(new
         {
-            games = run.Games, valid = stats.games, errors = run.Games - stats.games, stats.wins, stats.draws, stats.winrate,
+            games = results.Length, valid = stats.games, errors = results.Length - stats.games, stats.wins, stats.draws, stats.winrate,
+            swap_decks = swapDecks ? 1 : 0,
             S1 = SeatStats(1), S2 = SeatStats(2),
             avgDecisionMs = AutoLatency(valid.Sum(g => g.DecisionTicks), valid.Sum(g => (long)g.Steps)),
             avgSteps = valid.Length == 0 ? (double?)null : valid.Average(g => g.Steps),
@@ -3130,7 +3187,7 @@ internal static partial class TurnValueExperiment
             MissedFreeDamageSeat2 = valid.Sum(g => g.MissedFreeDamageSeat2),
             seconds = timer.Elapsed.TotalSeconds
         }));
-        return valid.Length == run.Games ? 0 : 1;
+        return valid.Length == results.Length ? 0 : 1;
 
         static (int games, int wins, int draws, double? winrate) Count(AutoDuelGame[] games)
         {

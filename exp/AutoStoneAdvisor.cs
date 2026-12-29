@@ -73,7 +73,7 @@ internal static partial class TurnValueExperiment
             var confirmed = postgameDeckContext ? PostgameDeck(req, type, meta) : null;
             var primary = confirmed ?? (!string.IsNullOrEmpty(req.DeckCode)
                 ? req.ParseSubmittedDeck(meta)
-                : deckByName.GetValueOrDefault(req.DeckName ?? "", decks[0]));
+                : ResolveDeck(deckByName, req.DeckName ?? "") ?? decks[0]);
             var startingCards = confirmed == null ? null : model.StartingCards(confirmed);
             if (type == "mulligan")
             {
@@ -519,11 +519,29 @@ internal static partial class TurnValueExperiment
 
         float[] Evaluate()
         {
+            if (samples.Count == 0) return [];
             var values = evaluateValues(samples.Select(x => x.State).ToArray(), samples.Select(x => x.History).ToArray());
             for (int i = 0; i < values.Length; i++)
                 if (samples[i].Terminal is float terminal) values[i] = terminal;
             samples.Clear();
             return values;
+        }
+
+        int Fallback(int i)
+        {
+            lethal[i] = false;
+            try
+            {
+                return AddSample(BuildLiveSnapshot(req, meta, [], out _), req, false, i, out _);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { return -1; }
+        }
+
+        var slots = Enumerable.Repeat(-1, options.Length).ToArray();
+        float[] OptionValues()
+        {
+            var values = Evaluate();
+            return slots.Select(slot => slot < 0 ? 0f : values[slot]).ToArray();
         }
 
         double[] scores = new double[options.Length];
@@ -618,6 +636,24 @@ internal static partial class TurnValueExperiment
                 return canWin;
             }
         }
+        else if (!isTargetChoice && options.Length > 1 &&
+            TryResolveAdaptChoice(req.OwnBoard, req, options, out var adaptSource))
+        {
+            for (int i = 0; i < options.Length; i++)
+            {
+                try
+                {
+                    var game = BuildAdaptChoiceSnapshot(req, adaptSource, options[i], meta, warnings);
+                    slots[i] = AddSample(game, req, true, i, out lethal[i]);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    warnings.Add($"Adapt choice {options[i].EntityId}: {ex.Message}");
+                    slots[i] = Fallback(i);
+                }
+            }
+            scores = Array.ConvertAll(OptionValues(), v => (double)v);
+        }
         else if (!isTargetChoice && options.Length > 1)
         {
             for (int i = 0; i < options.Length; i++)
@@ -679,7 +715,9 @@ internal static partial class TurnValueExperiment
         return new
         {
             ok = true, type = "choose", model = label, source = req.ChoiceSource ?? "", elapsedMs = sw.ElapsedMilliseconds,
-            postgameChoiceImmediateOnly = immediateOnly, winProb = Math.Round(topProb, 4),
+            postgameChoiceImmediateOnly = immediateOnly,
+            warnings = warnings.Distinct().ToArray(),
+            winProb = Math.Round(topProb, 4),
             options = ordered.Select((i, rank) => new
             {
                 entityId = options[i].EntityId, cardId = options[i].CardId, cost = options[i].Cost,

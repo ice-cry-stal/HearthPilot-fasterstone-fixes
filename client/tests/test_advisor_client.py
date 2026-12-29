@@ -529,6 +529,16 @@ class AdvisorClientTests(unittest.TestCase):
         self.assertEqual(.5, self.tracker.mulligan_wait_remaining(121.0))
         self.assertEqual(0.0, self.tracker.mulligan_wait_remaining(121.5))
 
+    def test_overload_is_not_charged_twice(self):
+        power = "GameState.DebugPrintPower() - "
+        # At turn start the client reports the overloaded crystals in both tags.
+        for line in ("TAG_CHANGE Entity=2 tag=OVERLOAD_LOCKED value=1",
+                     "TAG_CHANGE Entity=2 tag=RESOURCES_USED value=1"):
+            self.tracker.feed_line(power + line)
+        self.assertEqual(4, self.tracker._available_mana(1))
+        self.tracker.feed_line(power + "TAG_CHANGE Entity=2 tag=RESOURCES_USED value=4")
+        self.assertEqual(1, self.tracker._available_mana(1))
+
     def test_setesh_countdown_syncs_into_advise_request(self):
         power = "GameState.DebugPrintPower() - "
         self.assertEqual(0, self.tracker.build_advise_request()["ownSeteshTurns"])
@@ -1084,6 +1094,54 @@ class AdvisorClientTests(unittest.TestCase):
                 self.assertFalse(tracker.pending_choice["discover_layout"])
                 self.assertIsNone(tracker.advisor_request())
 
+    def test_rewind_reused_choice_entities_keep_updated_card_ids(self):
+        tracker = self.tracker
+        power = "GameState.DebugPrintPower() - "
+        choices = "GameState.DebugPrintEntityChoices() - "
+        for body in (
+            "FULL_ENTITY - Creating ID=102 CardID=TLC_102",
+            "tag=CONTROLLER value=1",
+            "tag=ZONE value=SETASIDE",
+            "FULL_ENTITY - Creating ID=103 CardID=BE_044",
+            "tag=CONTROLLER value=1",
+            "tag=ZONE value=SETASIDE",
+            "FULL_ENTITY - Updating [entityName=Choice id=102 zone=SETASIDE cardId=TLC_102 player=1] CardID=BE_859",
+            "FULL_ENTITY - Updating [entityName=Choice id=103 zone=SETASIDE cardId=BE_044 player=1] CardID=TLC_245",
+        ):
+            tracker.feed_line(power + body)
+        tracker.feed_line(choices + "id=55 Player=Local ChoiceType=GENERAL CountMin=1 CountMax=1")
+        tracker.feed_line(choices + "Entities[0]=[id=102 zone=SETASIDE cardId=TLC_102 player=1]")
+        tracker.feed_line(choices + "Entities[1]=[id=103 zone=SETASIDE cardId=BE_044 player=1]")
+
+        expected = [(102, "BE_859"), (103, "TLC_245")]
+        self.assertEqual(expected, tracker.pending_choice["entities"])
+        request = tracker.advisor_request()
+        self.assertEqual("choose", request["type"])
+        self.assertEqual(expected, [(c["entityId"], c["cardId"]) for c in request["choiceOptions"]])
+
+        tracker.feed_line("GameState.SendChoices() - id=55")
+        tracker.feed_line(power + "TAG_CHANGE Entity=102 tag=ZONE value=HAND")
+        tracker.feed_line(power + "TAG_CHANGE Entity=102 tag=ZONE_POSITION value=3")
+        hand = tracker.build_advise_request()["ownHand"]
+        self.assertEqual("BE_859", next(c["cardId"] for c in hand if c["entityId"] == 102))
+
+    def test_choice_fills_card_id_for_hidden_entity(self):
+        tracker = self.tracker
+        power = "GameState.DebugPrintPower() - "
+        choices = "GameState.DebugPrintEntityChoices() - "
+        tracker.feed_line(power + "FULL_ENTITY - Creating ID=102 CardID=")
+        tracker.feed_line(power + "tag=CONTROLLER value=1")
+        tracker.feed_line(power + "tag=ZONE value=SETASIDE")
+        self.assertEqual("", tracker.entities[102].card_id)
+        tracker.feed_line(choices + "id=55 Player=Local ChoiceType=GENERAL CountMin=1 CountMax=1")
+        tracker.feed_line(choices + "Entities[0]=[id=102 zone=SETASIDE cardId=BE_859 player=1]")
+
+        self.assertEqual("BE_859", tracker.entities[102].card_id)
+        self.assertEqual([(102, "BE_859")], tracker.pending_choice["entities"])
+        request = tracker.advisor_request()
+        self.assertEqual("choose", request["type"])
+        self.assertEqual(["BE_859"], [c["cardId"] for c in request["choiceOptions"]])
+
     def test_live_composite_location_exports_modular_parts_and_updates_signature(self):
         power = "GameState.DebugPrintPower() - "
         for zone, controller, key in (("HAND", 1, "ownHand"), ("PLAY", 1, "ownBoard"), ("PLAY", 2, "enemyBoard")):
@@ -1277,6 +1335,42 @@ class AdvisorClientTests(unittest.TestCase):
         self.assertEqual("AAECAePJBgb1", egg["deck_code"])
 
 
+    def test_general_choice_carries_source_entity_id_for_adapt_battlecries(self):
+        tracker = make_tracker()
+        tracker.player_names["Local"] = 1
+        power = "GameState.DebugPrintPower() - "
+        choices = "GameState.DebugPrintEntityChoices() - "
+        for line in (
+            "FULL_ENTITY - Creating ID=111 CardID=TLC_246",
+            "tag=CONTROLLER value=1",
+            "tag=ZONE value=PLAY",
+            "tag=CARDTYPE value=MINION",
+            "FULL_ENTITY - Creating ID=183 CardID=UNG_999t10",
+            "tag=CONTROLLER value=1",
+            "tag=ZONE value=SETASIDE",
+            "tag=CARDTYPE value=SPELL",
+            "FULL_ENTITY - Creating ID=184 CardID=UNG_999t5",
+            "tag=CONTROLLER value=1",
+            "tag=ZONE value=SETASIDE",
+            "tag=CARDTYPE value=SPELL",
+            "FULL_ENTITY - Creating ID=185 CardID=UNG_999t7",
+            "tag=CONTROLLER value=1",
+            "tag=ZONE value=SETASIDE",
+            "tag=CARDTYPE value=SPELL",
+        ):
+            tracker.feed_line(power + line)
+        tracker.feed_line(choices + "id=11 Player=Local TaskList=776 ChoiceType=GENERAL CountMin=1 CountMax=1")
+        tracker.feed_line(choices + "Source=[entityName=远古翼手龙 id=111 zone=PLAY zonePos=4 cardId=TLC_246 player=1]")
+        tracker.feed_line(choices + "Entities[0]=[entityName=氤氲迷雾 id=183 zone=SETASIDE zonePos=0 cardId=UNG_999t10 player=1]")
+        tracker.feed_line(choices + "Entities[1]=[entityName=液态外膜 id=184 zone=SETASIDE zonePos=0 cardId=UNG_999t5 player=1]")
+        tracker.feed_line(choices + "Entities[2]=[entityName=闪电之速 id=185 zone=SETASIDE zonePos=0 cardId=UNG_999t7 player=1]")
+        req = tracker.build_choice_request()
+        self.assertEqual("TLC_246", req["choiceSource"])
+        self.assertEqual(111, req["choiceSourceEntityId"])
+        self.assertEqual(["UNG_999t10", "UNG_999t5", "UNG_999t7"],
+                         [o["cardId"] for o in req["choiceOptions"]])
+
+
 class OverlayTests(unittest.TestCase):
     def make_app(self):
         cfg = {"profiles": {
@@ -1310,6 +1404,29 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(1, app._submit_advice.call_count)
         self.assertIsNone(app.last_scheduled_sig)
         self.assertEqual(1, app.req_seq)
+
+    def test_live_dispatch_waits_for_discover_task_list_but_not_block_end(self):
+        app = self.make_app()
+        tracker = app.tracker
+        tracker.player_names["Local"] = 1
+        app._submit_advice = Mock()
+        tracker.feed_line("GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY")
+        app._request_current_advice()
+        app._submit_advice.assert_not_called()
+
+        tracker.feed_line("PowerProcessor.PrepareHistoryForCurrentTaskList() - m_currentTaskList=45")
+        choices = "GameState.DebugPrintEntityChoices() - "
+        tracker.feed_line(choices + "id=7 Player=Local TaskList=45 ChoiceType=GENERAL CountMin=1 CountMax=1")
+        tracker.feed_line(choices + "Entities[0]=[id=70 zone=SETASIDE cardId=TEST_001 player=1]")
+        app._request_current_advice()
+        app._submit_advice.assert_not_called()
+
+        tracker.feed_line("PowerProcessor.EndCurrentTaskList() - m_currentTaskList=45")
+        self.assertGreater(tracker.block_depth, 0)
+        app._request_current_advice()
+        app._request_current_advice()
+        app._submit_advice.assert_called_once_with(tracker.advisor_request())
+        self.assertEqual("choose", app._submit_advice.call_args.args[0]["type"])
 
     def test_live_dispatch_routes_discover_and_mulligan_to_distinct_requests(self):
         app = self.make_app()
@@ -1935,6 +2052,35 @@ class MinionReadinessTests(unittest.TestCase):
         self.assert_readiness(33, 2, False)
         self.assert_readiness(34, 0, False)
         self.assertNotEqual(before_face_target, self.tracker.state_signature())
+
+    def test_granted_rush_with_live_minion_target_overrides_stale_exhaustion(self):
+        self.minion(176, "BE_850t", JUST_PLAYED=1, EXHAUSTED=1)
+        self.minion(18, "CATA_139", controller=2)
+        self.power("TAG_CHANGE Entity=176 tag=RUSH value=1",
+                   "TAG_CHANGE Entity=176 tag=ATTACKABLE_BY_RUSH value=1")
+        self.assert_readiness(176, 0, True)
+        self.options(52, (176, "NONE", (18,)))
+        self.assert_readiness(176, 0, False)
+        self.assertTrue(self.board_card(176)["rush"])
+        # Only the current options can override the tag. Do not change the entity itself.
+        self.options(53, (176, "REQ_NOT_EXHAUSTED_ACTIVATE", ()))
+        self.assert_readiness(176, 0, True)
+
+    def test_granted_rush_needs_a_valid_enemy_minion_and_unused_attack(self):
+        self.minion(18, "CATA_139", controller=2)
+        self.minion(33, "CS2_tk1")
+        self.minion(176, "BE_850t", JUST_PLAYED=1, RUSH=1, EXHAUSTED=1, ATTACKABLE_BY_RUSH=1)
+        for error, targets in (("NONE", ()), ("NONE", (21, 33)), ("REQ_ATTACKER_CAN_ATTACK", (18,))):
+            with self.subTest(error=error, targets=targets):
+                self.options(52, (176, error, targets))
+                self.assert_readiness(176, 0, True)
+        self.options(53, (176, "NONE", (18,)))
+        for tag, value in (("FROZEN", 1), ("CANT_ATTACK", 1), ("NUM_ATTACKS_THIS_TURN", 1),
+                           ("ACTIVATABLE_MINION", 1), ("DORMANT", 1), ("RUSH", 0)):
+            with self.subTest(tag=tag):
+                self.power(f"TAG_CHANGE Entity=176 tag={tag} value={value}")
+                self.assert_readiness(176, 0, True)
+                self.power(f"TAG_CHANGE Entity=176 tag={tag} value={1 - value}")
 
     def test_readiness_tag_changes_mark_state_dirty_and_invalidate_signature(self):
         self.minion(33, "CS2_tk1")

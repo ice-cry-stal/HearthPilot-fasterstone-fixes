@@ -17,6 +17,8 @@ if (args.Contains("--canonical-policy-only")) { CanonicalPolicyChecks.Run(); ret
 if (args.Contains("--shadow-trial-only")) { ShadowTrialProof.Run(); return; }
 if (args.Contains("--card-facts-only")) { CardFactsProof.Run(); return; }
 if (args.Contains("--retail-3722-only")) { Retail3722Proof.Run(); return; }
+if (args.Contains("--mana-weapon-only")) { ManaWeaponProof.Run(); return; }
+if (args.Contains("--foraging-slyvern-only")) { StandardSetsProof.Run(selectedProofs: new Action[] { ForagingSlyvernProof.Run }); return; }
 if (args.Contains("--attack-trigger-cards-only")) { AttackTriggerSweepProof.PositiveControls(); return; }
 if (args.Contains("--attack-trigger-inventory-only")) { AttackTriggerSweepProof.Inventory(); return; }
 if (args.Contains("--core-card-proofs-only")) { Core2026Proof.CardProofs(); return; }
@@ -248,9 +250,11 @@ if (args.Contains("--keywords-cfa-only"))
     return;
 }
 
+if (args.Contains("--herald-placement-only")) { HeraldPlacementProof.Run(); return; }
 if (args.Contains("--herald-only"))
 {
     HeraldProof.Run();
+    HeraldPlacementProof.Run();
     return;
 }
 
@@ -685,6 +689,7 @@ HandProgressRulesProof.Run();
 SplitEffectProof.Run("hand-progress");
 SplitEffectProof.Run("weapon-battlecry");
 HeraldProof.Run();
+HeraldPlacementProof.Run();
 CrossClassPlayabilityProof.Run(keywordOnly: false); // ~10 s for every implemented collectible: no sample mode
 ColossalProof.Run();
 FabledProof.Run();
@@ -694,6 +699,7 @@ StateTaskListDeterminismProof.Run();
 HistoryFactsProof.Run();
 CanonicalPolicyChecks.Run();
 BoardTransformReadinessProof.Run();
+ManaWeaponProof.Run();
 ShadowTrialProof.Run();
 AiFrontierProof.Run();
 PinnedReplayEngineProof.Run();

@@ -1326,7 +1326,59 @@ class OfflineGame(NamedTuple):
     path: Path
     offset: int
     seed: int
-    prior_key: Path | None
+    prior_key: Path | str | None
+
+
+GOLDEN_TEACHER = "__golden_teacher__"
+
+
+def prior_key_of(prior_path):
+    if prior_path is None or prior_path == GOLDEN_TEACHER:
+        return prior_path
+    return Path(prior_path).resolve()
+
+
+def golden_row_masks(group, targets, prior_keys, device):
+    offsets = targets["row_offsets"]
+    learner = torch.zeros(len(targets["kind"]), dtype=torch.bool, device=device)
+    game_mask = torch.zeros(len(targets["kind"]), dtype=torch.bool, device=device)
+    found = False
+    for gi, key in enumerate(prior_keys):
+        if key != GOLDEN_TEACHER:
+            continue
+        found = True
+        game = group[gi]
+        seat = game.get("Seat")
+        base = offsets[gi]
+        game_mask[base:offsets[gi + 1]] = True
+        n_steps = len(game.get("Steps", []))
+        n_eot = len(game.get("EotSamples", []))
+        for j, step in enumerate(game.get("Steps", [])):
+            if step.get("Seat") == seat:
+                learner[base + j] = True
+        for j, eot in enumerate(game.get("EotSamples", [])):
+            if eot.get("Seat") == seat:
+                learner[base + n_steps + j] = True
+        for j, turn0 in enumerate(game.get("Turn0Samples", [])):
+            if turn0.get("Seat") == seat:
+                learner[base + n_steps + n_eot + j] = True
+    return learner, game_mask if found else None
+
+
+def golden_policy_indices(group, targets, prior_keys):
+    if not prior_keys or GOLDEN_TEACHER not in prior_keys:
+        return []
+    row_game = {row: gi for row, gi, _ in targets["step_rows"]}
+    proposals = {row: (group[gi], group[gi]["Steps"][i]) for row, gi, i in targets["step_rows"]}
+    result = []
+    for output_idx, row in enumerate(targets["policy_rows"].tolist()):
+        game, step = proposals[row]
+        if step.get("Seat") != game.get("Seat"):
+            continue
+        gi = row_game.get(row)
+        if gi is not None and prior_keys[gi] == GOLDEN_TEACHER:
+            result.append(output_idx)
+    return result
 
 
 def parse_offline_pair(value):
@@ -1344,7 +1396,7 @@ def parse_offline_pair(value):
 def offline_shard_priors(pairs):
     shards = {}
     for directory, prior_path in pairs:
-        prior_key = prior_path.resolve() if prior_path is not None else None
+        prior_key = prior_key_of(prior_path)
         for path in offline_rollout_shards(directory):
             path = path.resolve()
             if shards.setdefault(path, prior_key) != prior_key:
@@ -1362,8 +1414,12 @@ def check_unique_game(seen, key):
 
 def index_offline_games(pairs):
     train, val = [], []
-    seen = set()
+    # Different arms can intentionally share seed/seat pairs (e.g. mixed neural + Golden training
+    # from the same paired plan). Scope duplicate detection per collector prior, while keeping
+    # duplicates within one arm/directory rejected.
+    seen_by_prior = {}
     for path, prior_key in offline_shard_priors(pairs).items():
+        seen = seen_by_prior.setdefault(prior_key, set())
         for offset, game in indexed_games(path):
             if game["Winner"] in (0, 1, 2):
                 seed = game["Seed"]
@@ -2236,18 +2292,24 @@ def split_own_games(games, *, by_seed=False):
 def collector_rollout_outputs(group, prior_keys, prior_models, inputs, targets, vocab, args, config):
     by_prior = defaultdict(list)
     for game_index, prior_key in enumerate(prior_keys):
+        if prior_key == GOLDEN_TEACHER:
+            continue
         by_prior[prior_key].append(game_index)
+    offsets = targets["row_offsets"]
+    mask = inputs[0]["act_mask"]
+    values = torch.zeros(offsets[-1], device=mask.device, dtype=torch.float32)
+    policy = torch.full(mask.shape, -torch.inf, device=mask.device, dtype=torch.float32)
+    if not by_prior:
+        return {"value_logit": values, "policy_logits": policy}
     with autocast(args):
         if len(by_prior) == 1:
-            prior = prior_models[prior_keys[0]]
-            if prior.config == config or (PRIVATE_FIELDS.keys().isdisjoint(inputs[0])
-                                          and can_reuse_trajectory(prior.config, config)):
-                return prior.forward_game_trajectory(*inputs)
+            prior_key, indices = next(iter(by_prior.items()))
+            if len(indices) == len(prior_keys):
+                prior = prior_models[prior_key]
+                if prior.config == config or (PRIVATE_FIELDS.keys().isdisjoint(inputs[0])
+                                              and can_reuse_trajectory(prior.config, config)):
+                    return prior.forward_game_trajectory(*inputs)
 
-        offsets = targets["row_offsets"]
-        mask = inputs[0]["act_mask"]
-        values = torch.zeros(offsets[-1], device=mask.device, dtype=torch.float32)
-        policy = torch.full(mask.shape, -torch.inf, device=mask.device, dtype=torch.float32)
         for prior_key, indices in by_prior.items():
             indices = [i for i in indices if offsets[i] != offsets[i + 1]]
             if not indices:
@@ -2267,15 +2329,16 @@ def collector_rollout_outputs(group, prior_keys, prior_models, inputs, targets, 
 
 def validation_batches(games, vocab, args, config, prior_models, workers):
     groups = batches(games, args.batch_games)
-    if (workers and prior_models and len(prior_models) == 1
-            and can_reuse_trajectory(next(iter(prior_models.values())).config, config)):
-        from distill_data import training_batches
-        reader = SimpleNamespace(**vars(args))
-        reader.workers = workers
-        # 单采集器直接消费同一批公开张量，无需把原始对局再传回主进程。
-        for items, packed in zip(groups, training_batches(games, reader, vocab, config), strict=True):
-            yield items, None, packed
-        return
+    if workers and prior_models and len(prior_models) == 1:
+        only_prior = next(iter(prior_models.values()))
+        if only_prior is not None and can_reuse_trajectory(only_prior.config, config):
+            from distill_data import training_batches
+            reader = SimpleNamespace(**vars(args))
+            reader.workers = workers
+            # 单采集器直接消费同一批公开张量，无需把原始对局再传回主进程。
+            for items, packed in zip(groups, training_batches(games, reader, vocab, config), strict=True):
+                yield items, None, packed
+            return
     for items in groups:
         group = items if prior_models is None else load_indexed_games(items)
         yield items, group, trajectory_batch(group, vocab, args.device, args, config=config)
@@ -2294,6 +2357,11 @@ def validate_own_games(model, rollout_policy, games, vocab, args, *, prior_model
     measure_anchor = anchor_enabled or measure_siblings
     labels, scores = [], []
     value_loss = policy_kl = 0.0
+    golden_value_loss = 0.0
+    golden_value_count = 0
+    golden_labels, golden_scores = [], []
+    golden_policy_ce = 0.0
+    golden_policy_count = 0
     turn0_labels, turn0_scores = [], []
     turn0_loss = 0.0
     policy_count = 0
@@ -2304,15 +2372,41 @@ def validate_own_games(model, rollout_policy, games, vocab, args, *, prior_model
     for items, group, (inputs, targets) in validation_batches(games, vocab, args, model.config, prior_models, workers):
         with autocast(args):
             output = model.forward_game_trajectory(*inputs)
+        prior_keys = [entry.prior_key for entry in items] if prior_models is not None else None
+        golden_mask = None
+        if prior_keys is not None and GOLDEN_TEACHER in prior_keys:
+            golden_mask, golden_game_mask = golden_row_masks(group, targets, prior_keys, args.device)
+            if golden_mask.any():
+                golden_value_loss += F.binary_cross_entropy_with_logits(
+                    output["value_logit"][golden_mask], targets["outcome"][golden_mask], reduction="sum").item()
+                golden_value_count += int(golden_mask.sum().item())
+            golden_policy = golden_policy_indices(group, targets, prior_keys)
+            if golden_policy:
+                g_idx = torch.as_tensor(golden_policy, dtype=torch.long, device=args.device)
+                g_rows = targets["policy_rows"][g_idx]
+                g_chosen = targets["chosen"][g_idx]
+                g_logp = policy_log_probs(output["policy_logits"][g_rows], inputs[0]["act_mask"][g_rows])
+                golden_policy_ce += (-g_logp.gather(1, g_chosen[:, None]).squeeze(1)).sum().item()
+                golden_policy_count += len(golden_policy)
+            keep = (~golden_game_mask) | golden_mask
+        else:
+            keep = None
         is_eot = targets["kind"] == 1
-        eot_values = output["value_logit"][is_eot]
-        eot_outcomes = targets["outcome"][is_eot]
+        eot_select = is_eot if keep is None else (is_eot & keep)
+        eot_values = output["value_logit"][eot_select]
+        eot_outcomes = targets["outcome"][eot_select]
         value_loss += F.binary_cross_entropy_with_logits(eot_values, eot_outcomes, reduction="sum").item()
         labels.extend(eot_outcomes.tolist())
         scores.extend(eot_values.tolist())
+        if golden_mask is not None:
+            golden_eot = golden_mask & is_eot
+            if golden_eot.any():
+                golden_labels.extend(targets["outcome"][golden_eot].tolist())
+                golden_scores.extend(output["value_logit"][golden_eot].float().tolist())
         is_turn0 = targets["kind"] == 2
-        turn0_values = output["value_logit"][is_turn0]
-        turn0_outcomes = targets["outcome"][is_turn0]
+        turn0_select = is_turn0 if keep is None else (is_turn0 & keep)
+        turn0_values = output["value_logit"][turn0_select]
+        turn0_outcomes = targets["outcome"][turn0_select]
         turn0_loss += F.binary_cross_entropy_with_logits(turn0_values, turn0_outcomes, reduction="sum").item()
         turn0_labels.extend(turn0_outcomes.tolist())
         turn0_scores.extend(turn0_values.tolist())
@@ -2321,7 +2415,6 @@ def validate_own_games(model, rollout_policy, games, vocab, args, *, prior_model
         reference = output if model is init_policy else None
         if len(rows):
             if prior_models is not None:
-                prior_keys = [entry.prior_key for entry in items]
                 rollout = (output if all(prior_models[key] is model for key in prior_keys) else
                            collector_rollout_outputs(group, prior_keys, prior_models, inputs, targets,
                                                      vocab, args, model.config))
@@ -2371,6 +2464,13 @@ def validate_own_games(model, rollout_policy, games, vocab, args, *, prior_model
                    val_turn0_vf=turn0_loss / len(turn0_labels) if turn0_labels else None,
                    val_turn0_auc=binary_auc(turn0_labels, turn0_scores) if turn0_labels else None,
                    val_policy_kl=policy_kl / policy_count if policy_count else None)
+    if golden_value_count:
+        metrics.update(val_golden_value_rows=golden_value_count,
+                       val_golden_vf=golden_value_loss / golden_value_count,
+                       val_golden_eot_auc=binary_auc(golden_labels, golden_scores) if golden_labels else None)
+    if golden_policy_count:
+        metrics.update(val_golden_policy_rows=golden_policy_count,
+                       val_golden_policy_ce=golden_policy_ce / golden_policy_count)
     if delta_enabled or group_count:
         metrics.update(val_list_loss=list_sum / list_weight_sum if list_weight_sum else None,
                        val_top1_acc=top1 / group_count if group_count else None,
@@ -2449,11 +2549,16 @@ def online_update(model, anchor, rollout_policy, optimizer, group, vocab, args, 
     aux_groups = [sibling for game in group for sibling in delta_groups(game, args, teacher=aux_teacher)] if aux_teacher else []
     if init_policy is None:
         init_policy = rollout_policy
+    prior_keys_list = prior_keys if prior_keys is not None else [None] * len(group)
+    row_game = {row: gi for row, gi, _ in targets["step_rows"]}
+    golden_policy = golden_policy_indices(group, targets, prior_keys_list) if is_exit else []
     search_flags = targets["has_search_q"].tolist() if is_exit else [False] * len(targets["policy_rows"])
     eligible = []
     searched = []
     for output_idx, (row, has_search_q) in enumerate(zip(targets["policy_rows"].tolist(), search_flags)):
         game, step = policy_proposals[row]
+        if prior_keys_list[row_game[row]] == GOLDEN_TEACHER:
+            continue
         # 零访问根只有回退动作。AWR 只用于没有搜索记录的旧轨迹。
         if is_exit and not has_search_q and (step.get("SearchVisits") is not None or step.get("SearchQ") is not None):
             continue
@@ -2525,6 +2630,15 @@ def online_update(model, anchor, rollout_policy, optimizer, group, vocab, args, 
                       if private is not None else {})
     fair_target, advantage = prepare_online_targets(group, targets, args, group_adv, private_values,
                                                     rollout.get("value_logit"))
+    golden_value_rows = 0
+    weights = targets["weights"]
+    if is_exit and GOLDEN_TEACHER in prior_keys_list:
+        golden_mask, golden_game_mask = golden_row_masks(group, targets, prior_keys_list, args.device)
+        golden_value_rows = int(golden_mask.sum().item())
+        fair_target = fair_target.clone()
+        fair_target[golden_mask] = targets["outcome"][golden_mask]
+        weights = weights.clone()
+        weights = weights * ((~golden_game_mask) | golden_mask).to(weights.dtype)
 
     def selected_log_probs(logits):
         logits = logits[rows]
@@ -2556,8 +2670,8 @@ def online_update(model, anchor, rollout_policy, optimizer, group, vocab, args, 
             output = model.forward_game_trajectory(*inputs, privileged=privileged)
         value = output["value_logit"]
         vf = F.binary_cross_entropy_with_logits(value, fair_target, reduction="none")
-        vf_loss = weighted_mean(vf, targets["weights"])
-        aux = weighted_mean(auxiliary_loss(output, targets), targets["weights"])
+        vf_loss = weighted_mean(vf, weights)
+        aux = weighted_mean(auxiliary_loss(output, targets), weights)
         zero = value.new_zeros(())
         eot_hist_consist = zero
         v_mono_loss = v_mono_viol_hp = v_mono_viol_attack = zero
@@ -2599,15 +2713,24 @@ def online_update(model, anchor, rollout_policy, optimizer, group, vocab, args, 
                 if legacy_idx:
                     pg = pg + len(legacy_idx) * weighted_mean(-new[legacy_idx], awr)
                 pg = pg / len(rows)
+        golden_ce = zero
+        policy_loss = pg
+        if golden_policy:
+            g_idx = torch.as_tensor(golden_policy, dtype=torch.long, device=args.device)
+            g_rows = targets["policy_rows"][g_idx]
+            g_chosen = targets["chosen"][g_idx]
+            g_logp = policy_log_probs(output["policy_logits"][g_rows], batch["act_mask"][g_rows])
+            golden_ce = -g_logp.gather(1, g_chosen[:, None]).squeeze(1).mean()
+            policy_loss = pg + golden_ce
         if expert_inputs is not None:
             with autocast(args):
                 expert_output = model.forward_game_trajectory(*expert_inputs)
             bc = F.cross_entropy(expert_output["policy_logits"][expert_targets["policy_rows"]],
                                  expert_targets["chosen"])
         if vf_weight == 1.0:
-            loss = pg + vf_loss + args.aux_weight * aux
+            loss = policy_loss + vf_loss + args.aux_weight * aux
         else:
-            loss = pg + vf_weight * (vf_loss + args.aux_weight * aux)
+            loss = policy_loss + vf_weight * (vf_loss + args.aux_weight * aux)
         loss = (loss + args.priv_vf_weight * priv_loss + kl_weight * kl_bc +
                 args.kl_self_weight * kl_self + bc_weight * bc - args.entropy_coef * entropy)
         loss = loss + getattr(args, "eot_hist_consist_coef", 0.0) * eot_hist_consist
@@ -2703,7 +2826,9 @@ def online_update(model, anchor, rollout_policy, optimizer, group, vocab, args, 
                             search_policy_losing_steps=sum(proposals[i][0]["Winner"] not in (0, proposals[i][1]["Seat"])
                                                            for i in search_idx),
                             approx_kl=approx.item(), entropy=entropy.item(),
-                            policy_steps=len(rows), bc_aux_loss=bc.item()))
+                            policy_steps=len(rows), bc_aux_loss=bc.item(),
+                            golden_policy_rows=len(golden_policy), golden_value_rows=golden_value_rows,
+                            golden_ce_loss=golden_ce.item(), policy_loss_total=policy_loss.item()))
         if use_v_mono:
             metrics[-1].update(v_mono_loss=v_mono_loss.item(),
                                v_mono_viol_hp=v_mono_viol_hp.item(),
@@ -3447,7 +3572,7 @@ def offline_resume_settings(args, pairs):
     from distill_data import data_files, file_stamp
     _, files = data_files([directory for directory, _ in pairs])
     for path in (args.init, args.anchor, args.expand_vocab_embeddings, args.data_index, args.holdout_seeds,
-                 *(prior for _, prior in pairs)):
+                 *(prior for _, prior in pairs if prior is not None and prior != GOLDEN_TEACHER)):
         if path is not None:
             files.append(file_stamp(path))
     output_options = ("out", "resume", "save_every", "max_updates", "validation_workers", "skip_epoch_copies")
@@ -3460,6 +3585,8 @@ def offline_resume_settings(args, pairs):
 
 
 def check_collector(directory, prior, *, self_update=False):
+    if prior == GOLDEN_TEACHER:
+        return
     if self_update:
         recorded = directory / "collector.pt"
         if not recorded.is_file() or not recorded.samefile(prior):
@@ -3472,10 +3599,47 @@ def check_collector(directory, prior, *, self_update=False):
             raise ValueError(f"Collector differs from {recorded}. Use the original collector for this round")
 
 
+def check_golden_sources(pairs):
+    for directory, prior in pairs:
+        if prior != GOLDEN_TEACHER:
+            continue
+        train_rows = val_rows = games = opponent_rows = 0
+        for path in offline_rollout_shards(directory):
+            for _, line in indexed_lines(path):
+                game = json.loads(line)
+                if game.get("Winner") not in (0, 1, 2):
+                    continue
+                games += 1
+                primary = game.get("Seat")
+                split_val = game.get("Seed", 0) % 10 == 0
+                for step in game.get("Steps", []):
+                    if len(step.get("Actions", [])) < 2:
+                        continue
+                    if step.get("Seat") == primary:
+                        if split_val:
+                            val_rows += 1
+                        else:
+                            train_rows += 1
+                    elif step.get("Seat") in (1, 2):
+                        opponent_rows += 1
+        info = dict(golden_source=str(directory), games=games, train_policy_rows=train_rows,
+                    val_policy_rows=val_rows, opponent_seat_rows=opponent_rows)
+        print("GOLDEN_SOURCE " + json.dumps(info), flush=True)
+        if games == 0:
+            raise ValueError(f"Golden teacher source has no games: {directory}")
+        if train_rows == 0 or val_rows == 0:
+            raise ValueError(f"Golden teacher source lacks eligible learner-seat multi-action labels "
+                             f"(train={train_rows}, val={val_rows}, opponent_seat={opponent_rows}, games={games}): {directory}")
+
+
 def train_exit_offline(args):
-    pairs = args.offline_pairs or [(directory, None) for directory in args.offline_dirs]
+    pairs = list(args.offline_pairs or [(directory, None) for directory in args.offline_dirs])
+    pairs += [(directory, GOLDEN_TEACHER) for directory in getattr(args, "golden_dirs", [])]
+    if not pairs:
+        raise ValueError("No offline rollout dirs")
     for directory, prior in pairs:
         check_collector(directory, prior or args.init)
+    check_golden_sources(pairs)
     summary = hasattr(args, "deck_summary_lr_scale")
     scale_key = "deck_summary_lr_scale" if summary else "flat_lr_scale"
     scale = getattr(args, scale_key, None)
@@ -3525,9 +3689,11 @@ def train_exit_offline(args):
         init_policy.eval().requires_grad_(False)
     require_exit_delta_head(model, args)
     prior_models = {}
-    for key in dict.fromkeys(path.resolve() if path is not None else None for _, path in pairs):
+    for key in dict.fromkeys(prior_key_of(path) for _, path in pairs):
         if key is None:
             prior_models[key] = init_policy
+        elif key == GOLDEN_TEACHER:
+            prior_models[key] = None
         else:
             prior, prior_vocab = load_checkpoint(key, args.device, mask_hand_age=model.config.mask_hand_age)
             if prior.config.mask_hand_age != model.config.mask_hand_age:
@@ -3540,7 +3706,8 @@ def train_exit_offline(args):
     extra_embs = None
     if getattr(args, "expand_vocab_embeddings", None) is not None:
         extra_embs = json.loads(args.expand_vocab_embeddings.read_text(encoding="utf-8"))["embeddings"]
-        model, vocab = expand_vocab_from_embeddings(model, base_vocab, extra_embs, init_policy, *prior_models.values())
+        model, vocab = expand_vocab_from_embeddings(model, base_vocab, extra_embs, init_policy,
+                                                    *(net for net in prior_models.values() if net is not None))
     anchor = init_policy
     if not args.dry_run_target_kl and args.anchor_mode != "self" and args.anchor is not None:
         anchor, anchor_vocab = load_checkpoint(args.anchor, args.device, mask_hand_age=model.config.mask_hand_age)
@@ -3551,7 +3718,7 @@ def train_exit_offline(args):
         anchor.eval().requires_grad_(False)
         if extra_embs is not None:
             expand_model_vocab(anchor, base_vocab, extra_embs, zero_new=True)
-    if any(net.config.use_deck_context for net in (model, anchor, *prior_models.values())):
+    if any(net is not None and net.config.use_deck_context for net in (model, anchor, *prior_models.values())):
         from multideck import load_decks
         directories = [directory for directory, _ in pairs]
         if not args.dry_run_target_kl and model.config.use_deck_context and args.bc_aux_weight:
@@ -3639,12 +3806,20 @@ def train_exit_offline(args):
                                     **cuda_cost(args.device, previous_peak))
                     if remaining == 0 and not (last and epoch == args.update_epochs):
                         return
-            if not sum(u["policy_steps"] for u in updates):
+            if not sum(u["policy_steps"] + u.get("golden_policy_rows", 0) for u in updates):
                 raise RuntimeError("No eligible offline policy steps in this epoch")
+            if getattr(args, "golden_dirs", []) and not sum(u.get("golden_policy_rows", 0) for u in updates):
+                raise RuntimeError("Golden teacher dirs produced zero eligible policy rows in this epoch")
             post = validate_own_games(model, init_policy, val_index, vocab, args, prior_models=prior_models)
+            if getattr(args, "golden_dirs", []) and not post.get("val_golden_policy_rows"):
+                raise RuntimeError("Golden teacher validation produced zero eligible policy rows")
             metrics = {key: float(np.mean([u[key] for u in updates]))
                        for key in ("pg_loss", "vf_loss", "kl_bc", "kl_self", "entropy",
                                    "eot_hist_consist")}
+            if any(u.get("golden_policy_rows", 0) for u in updates):
+                metrics.update({key: float(np.mean([u[key] for u in updates]))
+                                for key in ("golden_policy_rows", "golden_value_rows", "golden_ce_loss",
+                                            "policy_loss_total")})
             if args.v_mono_weight > 0 and "v_mono_loss" in updates[0]:
                 metrics.update({key: float(np.mean([u[key] for u in updates]))
                                 for key in ("v_mono_loss", "v_mono_viol_hp", "v_mono_viol_attack")})
@@ -4020,6 +4195,8 @@ def main():
             offline.add_argument("--offline-pairs", type=parse_offline_pair, nargs="+", default=[],
                                  metavar="DIR=PRIOR_CKPT",
                                  help="Train jointly from saved rollout shards and their collector checkpoints.")
+            online.add_argument("--golden-dirs", type=Path, nargs="+", default=[],
+                                help="GoldenPilot teacher rollout dirs: outcome value/EOT targets and weight-1 chosen-action CE, no neural collector prior.")
             add_holdout_options(online)
             online.add_argument("--data-index", type=Path, help="Reuse a distill_data.py index with --offline-dirs or --offline-pairs.")
             add_validation_workers(online)
@@ -4111,17 +4288,17 @@ def main():
                     parser.error(f"{option} must be finite and positive")
                 if args.delta_arch is not None:
                     parser.error(f"{option} builds a public student without --delta-arch")
-                if (args.dry_run_target_kl or not (args.offline_dirs or args.offline_pairs)
+                if (args.dry_run_target_kl or not (args.offline_dirs or args.offline_pairs or args.golden_dirs)
                         or args.history_mode not in (None, "none")):
                     parser.error(f"{option} requires offline ExIt training from a no-history V3 checkpoint")
             if args.validation_workers < 0 or (args.validation_workers and
-                    (args.dry_run_target_kl or not (args.offline_dirs or args.offline_pairs))):
+                    (args.dry_run_target_kl or not (args.offline_dirs or args.offline_pairs or args.golden_dirs))):
                 parser.error("--validation-workers requires offline ExIt training and a nonnegative count")
             if args.save_every < 0:
                 parser.error("--save-every must be nonnegative")
             if args.max_updates is not None and (args.max_updates < 1 or not (args.save_every or args.resume)):
                 parser.error("Positive --max-updates requires --save-every or --resume")
-            if (args.resume or args.save_every) and (args.dry_run_target_kl or not (args.offline_dirs or args.offline_pairs)):
+            if (args.resume or args.save_every) and (args.dry_run_target_kl or not (args.offline_dirs or args.offline_pairs or args.golden_dirs)):
                 parser.error("--resume and --save-every require offline ExIt training")
             if getattr(args, "skip_epoch_copies", False):
                 if args.update_epochs != 1 or not (args.save_every or args.resume):
@@ -4130,16 +4307,16 @@ def main():
                     parser.error("--skip-epoch-copies requires a directory without older best or epoch files")
             if args.resume and not (args.out / "resume.pt").is_file():
                 parser.error("--resume requires an existing resume.pt")
-            if ((args.offline_dirs or args.offline_pairs) and not args.dry_run_target_kl
+            if ((args.offline_dirs or args.offline_pairs or args.golden_dirs) and not args.dry_run_target_kl
                     and not args.resume and (args.out / "resume.pt").exists()):
                 parser.error("Existing offline checkpoint, use --resume or a different --out")
-            if args.data_index and (not (args.offline_dirs or args.offline_pairs) or not args.data_index.is_file()):
+            if args.data_index and (not (args.offline_dirs or args.offline_pairs or args.golden_dirs) or args.golden_dirs or not args.data_index.is_file()):
                 parser.error("--data-index requires an existing index and --offline-dirs or --offline-pairs")
-            if args.holdout_seeds and not (args.offline_dirs or args.offline_pairs):
+            if args.holdout_seeds and not (args.offline_dirs or args.offline_pairs or args.golden_dirs):
                 parser.error("--holdout-seeds requires --offline-dirs or --offline-pairs")
             if getattr(args, "defer_holdout", False) and not args.holdout_seeds:
                 parser.error("--defer-holdout requires --holdout-seeds")
-            if args.dry_run_target_kl and not (args.offline_dirs or args.offline_pairs):
+            if args.dry_run_target_kl and not (args.offline_dirs or args.offline_pairs or args.golden_dirs):
                 parser.error("--dry-run-target-kl requires --offline-dirs or --offline-pairs")
             for name in ("delta-w-adv", "exit-vf-weight", "eot-hist-consist-coef", "value-anchor-weight"):
                 value = getattr(args, name.replace("-", "_"))
@@ -4202,7 +4379,7 @@ def main():
         train_value_ft(args)
     elif args.mode == "delta-ft":
         train_delta_ft(args)
-    elif args.mode == "exit" and (args.offline_dirs or args.offline_pairs):
+    elif args.mode == "exit" and (args.offline_dirs or args.offline_pairs or args.golden_dirs):
         train_exit_offline(args)
     else:
         train_online(args)

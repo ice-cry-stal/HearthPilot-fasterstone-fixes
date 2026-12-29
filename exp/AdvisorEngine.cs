@@ -75,6 +75,7 @@ internal static partial class TurnValueExperiment
         public bool PoweredUp { get; set; }
         public string DarkGiftCardId { get; set; }
         public string StoredSpellCardId { get; set; }
+        public string[] CapturedCardIds { get; set; } = [];
         public bool Taunt { get; set; }
         public bool DivineShield { get; set; }
         public bool Rush { get; set; }
@@ -197,6 +198,7 @@ internal static partial class TurnValueExperiment
         public LiveMulliganCardDto[] Offered { get; set; } = [];
         // Discover / Choice fields
         public string ChoiceSource { get; set; }
+        public int ChoiceSourceEntityId { get; set; }
         public string ChoiceType { get; set; } = "";
         public string ChoiceEffect { get; set; } = "";
         public LiveHandCardDto[] ChoiceOptions { get; set; } = [];
@@ -478,6 +480,20 @@ internal static partial class TurnValueExperiment
                     ent.Card.UpdateHistoryDisplays(ent);
                 }
             }
+            if (hc.CardId == "CAP_805t" && hc.CapturedCardIds is { Length: > 0 })
+            {
+                var captureEnchant = TryCard("CAP_805e");
+                if (captureEnchant != null)
+                {
+                    foreach (var rawCapturedId in hc.CapturedCardIds)
+                    {
+                        var capturedId = rawCapturedId?.Trim();
+                        if (string.IsNullOrEmpty(capturedId)) continue;
+                        var captured = SafeLookupCard(capturedId, fallbackMinion: true, warnings, "灵质捕获随从");
+                        Enchantment.GetInstance(p1, ent, ent, captureEnchant).CapturedCard = captured;
+                    }
+                }
+            }
 
             int liveCost = Math.Max(0, hc.Cost);
             if (!string.IsNullOrEmpty(hc.DarkGiftCardId))
@@ -617,6 +633,15 @@ internal static partial class TurnValueExperiment
             if (minion.Zone == minion.Controller.BoardZone)
             {
                 RestoreLiveMinion(game, minion, live);
+                if (live.Silenced && live.Dormant <= 0 && !minion.IsDormant)
+                {
+                    // The SILENCED tag alone leaves deathrattles, triggers and auras active. Silence for real,
+                    // then restore the live stats and keywords, which may have been gained after the silence.
+                    try { minion.Silence(); }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    { warnings.Add($"Could not silence {live.CardId}: {ex.Message}"); }
+                    RestoreLiveMinion(game, minion, live);
+                }
                 SyncLiveDormantMinion(game, minion, live, warnings);
             }
         foreach (var (ent, _, live) in handPairs)
@@ -774,7 +799,9 @@ internal static partial class TurnValueExperiment
     {
         if (dto.MaxMana > 10) ctrl[GameTag.MAXRESOURCES] = dto.MaxMana;
         ctrl.BaseMana = Math.Clamp(dto.BaseMana, 0, Math.Max(10, dto.MaxMana));
-        ctrl.UsedMana = Math.Clamp(dto.UsedMana, 0, 30);
+        // The client's RESOURCES_USED already includes the crystals locked by overload, while
+        // Controller.RemainingMana subtracts OverloadLocked separately.
+        ctrl.UsedMana = Math.Clamp(dto.UsedMana - Math.Max(0, dto.OverloadLocked), 0, 30);
         ctrl.TemporaryMana = Math.Clamp(dto.TempMana, 0, 20);
         ctrl.OverloadOwed = Math.Max(0, dto.OverloadOwed);
         ctrl.OverloadLocked = Math.Max(0, dto.OverloadLocked);
@@ -1504,6 +1531,7 @@ internal static partial class TurnValueExperiment
         EntityId = o.EntityId, CardId = o.CardId, Cost = o.Cost, Attack = o.Attack, Health = o.Health,
         ScriptData1 = o.ScriptData1, ScriptData2 = o.ScriptData2, PoweredUp = o.PoweredUp,
         DarkGiftCardId = o.DarkGiftCardId, StoredSpellCardId = o.StoredSpellCardId,
+        CapturedCardIds = o.CapturedCardIds,
         Taunt = o.Taunt, DivineShield = o.DivineShield, Rush = o.Rush, Charge = o.Charge,
         Lifesteal = o.Lifesteal, Reborn = o.Reborn, Windfury = o.Windfury, Stealth = o.Stealth,
         Poisonous = o.Poisonous, Elusive = o.Elusive,
@@ -1511,6 +1539,49 @@ internal static partial class TurnValueExperiment
         Preparing = o.Preparing, Prepared = o.Prepared, Tradeable = o.Tradeable,
         ApplyDarkGiftStats = !string.IsNullOrEmpty(o.DarkGiftCardId)
     };
+
+    // Adapt-style battlecries (e.g. TLC_246 远古翼手龙 / TLC_245 远古迅猛龙 / TLC_242 始生怪熊)
+    // present three UNG_999t* adaptation tokens as a GENERAL choice. Unlike Discover options these
+    // tokens are not cards added to hand — selecting one immediately attaches <token>e to the battlecry
+    // source minion on board. Treating them as Discover cards produced three nearly identical dead-card
+    // snapshots, so the pick degenerated to evaluation noise (issue #37).
+    private static bool IsAdaptChoiceOption(LiveHandCardDto opt) =>
+        opt?.CardId != null
+        && opt.CardId.StartsWith("UNG_999t", StringComparison.OrdinalIgnoreCase)
+        && TryCard(opt.CardId + "e") is { Type: CardType.ENCHANTMENT, Implemented: true };
+
+    private static bool TryResolveAdaptChoice(LiveBoardEntityDto[] ownBoard, AdvisorRequest req,
+        LiveHandCardDto[] options, out LiveBoardEntityDto source)
+    {
+        source = null;
+        if (ownBoard == null || ownBoard.Length == 0 || options == null || options.Length == 0) return false;
+        if (!options.All(IsAdaptChoiceOption)) return false;
+        if (req.ChoiceSourceEntityId > 0)
+            source = ownBoard.FirstOrDefault(b => b.EntityId == req.ChoiceSourceEntityId);
+        if (source == null && !string.IsNullOrEmpty(req.ChoiceSource))
+        {
+            var matches = ownBoard
+                .Where(b => string.Equals(b.CardId, req.ChoiceSource, StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            if (matches.Length == 1) source = matches[0];
+        }
+        return source != null;
+    }
+
+    private static Game BuildAdaptChoiceSnapshot(AdvisorRequest req, LiveBoardEntityDto adaptSource,
+        LiveHandCardDto opt, ExperimentMeta meta, List<string> warnings)
+    {
+        var adaptLiveIds = new Dictionary<int, int>();
+        var gOpt = BuildLiveSnapshot(req, meta, warnings, out _, adaptLiveIds);
+        int simSourceId = adaptLiveIds.FirstOrDefault(kv => kv.Value == adaptSource.EntityId).Key;
+        if (simSourceId > 0 && gOpt.IdEntityDic.TryGetValue(simSourceId, out var simSource)
+            && simSource is Minion adaptMinion && TryCard(opt.CardId + "e") is { } adaptBuff)
+        {
+            Generic.AddEnchantmentBlock(gOpt, adaptBuff, adaptMinion, adaptMinion);
+            gOpt.AuraUpdate();
+        }
+        return gOpt;
+    }
 
     private static AdvisorRequest BuildPostChoiceRequest(AdvisorRequest req, LiveHandCardDto opt, bool isDarkGiftDiscover)
     {
@@ -2020,7 +2091,7 @@ internal static partial class TurnValueExperiment
 
                 ImportedDeck primary = !string.IsNullOrEmpty(req.DeckCode)
                     ? req.ParseSubmittedDeck(meta)
-                    : deckByName.GetValueOrDefault(req.DeckName ?? "防战", decks[0]);
+                    : ResolveDeck(deckByName, req.DeckName ?? "防战") ?? decks[0];
                 var pilot = BuildCleanGolden(primary, brain, searchBudget);
                 var deckPlan = llmBundle?.ForDeck(primary.Label);
                 var effSearchHook = deckPlan == null ? searchHook : (searchHook != null
@@ -2208,14 +2279,25 @@ internal static partial class TurnValueExperiment
                     }
 
                     bool isDarkGiftDiscover = string.Equals(req.ChoiceSource, "EDR_102t", StringComparison.OrdinalIgnoreCase);
+                    bool isAdaptChoice = TryResolveAdaptChoice(req.OwnBoard, req, optList, out var adaptSource);
 
                     var evals = new List<(LiveHandCardDto Opt, double TacticalVal, FairBotState EndState, bool Lethal, List<string> Warns)>();
                     for (int oi = 0; oi < optList.Length; oi++)
                     {
                         var opt = optList[oi];
                         var wOpt = new List<string>();
-                        var optReq = BuildPostChoiceRequest(req, opt, isDarkGiftDiscover);
-                        var gOpt = BuildLiveSnapshot(optReq, meta, wOpt, out _);
+                        AdvisorRequest optReq;
+                        Game gOpt;
+                        if (isAdaptChoice)
+                        {
+                            optReq = req;
+                            gOpt = BuildAdaptChoiceSnapshot(req, adaptSource, opt, meta, wOpt);
+                        }
+                        else
+                        {
+                            optReq = BuildPostChoiceRequest(req, opt, isDarkGiftDiscover);
+                            gOpt = BuildLiveSnapshot(optReq, meta, wOpt, out _);
+                        }
                         int seedC = unchecked(9173 * gOpt.Turn + optReq.OwnHand.Length * 37 + oi * 13 + 17);
                         var viewC = pilot.Options.FairViewFactory(gOpt, gOpt.Player1.PlayerId, seedC, LabDeckStyles.StyleFor(LabArchetype(primary)));
                         double tVal = 0;
@@ -2250,7 +2332,8 @@ internal static partial class TurnValueExperiment
                     // or evaluating Dark Gift payoffs (whose bonus stats/keywords matter on play), run a fast next-turn probe.
                     bool allTied = evals.Count > 1 && (evals.Max(e => e.TacticalVal) - evals.Min(e => e.TacticalVal)) < 0.05;
                     var nextTurnBonus = new double[evals.Count];
-                    if (allTied || isDarkGiftDiscover)
+                    bool probeNextTurn = (allTied && !isAdaptChoice) || isDarkGiftDiscover;
+                    if (probeNextTurn)
                     {
                         for (int oi = 0; oi < evals.Count; oi++)
                         {
@@ -2281,14 +2364,14 @@ internal static partial class TurnValueExperiment
                         var ev = evals[oi];
                         double baseVal = isDarkGiftDiscover && !allTied
                             ? (0.35 * ev.TacticalVal + 0.65 * nextTurnBonus[oi])
-                            : (allTied ? nextTurnBonus[oi] : ev.TacticalVal);
+                            : (probeNextTurn ? nextTurnBonus[oi] : ev.TacticalVal);
                         double sc = baseVal;
                         if (!ev.Lethal && (reranker != null || finalistScore != null) && ev.EndState != null && evals.Count > 1)
                         {
                             double rr = finalistScore != null
                                 ? finalistScore(ExtractMetaSample(ev.EndState, req.OppPlayed, 1, primary.Label, "", ev.TacticalVal, bestReplyC, evals.Count, oi, req.Temporal12), tfBlend) * 100.0
                                 : reranker.Score(ExtractRerankSample(ev.EndState, ev.TacticalVal, bestReplyC, evals.Count, oi, req.OppPlayed, primary, poolDeckIds, brain), blend) * 100.0;
-                            sc = (allTied || isDarkGiftDiscover) ? (0.7 * baseVal + 0.3 * rr) : rr;
+                            sc = probeNextTurn ? (0.7 * baseVal + 0.3 * rr) : rr;
                         }
                         scored.Add((ev.Opt, sc, ev.TacticalVal, ev.Lethal));
                     }
