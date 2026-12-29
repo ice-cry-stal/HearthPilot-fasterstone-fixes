@@ -1050,8 +1050,13 @@ internal static partial class TurnValueExperiment
         m[GameTag.WINDFURY] = b.Windfury ? 1 : 0;
         m[GameTag.LIFESTEAL] = b.Lifesteal ? 1 : 0;
         m[GameTag.POISONOUS] = b.Poisonous ? 1 : 0;
-        m[GameTag.CANT_BE_TARGETED_BY_SPELLS] = b.Elusive ? 1 : 0;
-        m[GameTag.CANT_BE_TARGETED_BY_HERO_POWERS] = b.Elusive ? 1 : 0;
+        // The live client hides Elusive while a minion is Dormant (ELUSIVE/CANT_BE_TARGETED tags are 0 until it
+        // awakens), so keep the printed/card targeting state for sleeping minions instead of pinning it false.
+        if (b.Elusive || b.Dormant <= 0 || b.Silenced)
+        {
+            m[GameTag.CANT_BE_TARGETED_BY_SPELLS] = b.Elusive ? 1 : 0;
+            m[GameTag.CANT_BE_TARGETED_BY_HERO_POWERS] = b.Elusive ? 1 : 0;
+        }
         m[GameTag.SPELLPOWER] = Math.Max(0, b.SpellPower);
         if (b.ScriptData1 != 0) m[GameTag.TAG_SCRIPT_DATA_NUM_1] = b.ScriptData1;
         if (b.ScriptData2 > 0) m[GameTag.TAG_SCRIPT_DATA_NUM_2] = b.ScriptData2;

@@ -565,12 +565,18 @@ internal static partial class TurnValueExperiment
                     EntityId = 612, CardId = "EDR_840t2", Attack = 4, Health = 2,
                     Dormant = 1, DormantTurns = 1, Exhausted = true, NumTurnsInPlay = 3,
                     Enchantments = ["EDR_840t2e1"]
+                },
+                new LiveBoardEntityDto {
+                    EntityId = 613, CardId = "EDR_840t1", Attack = 3, Health = 3,
+                    Dormant = 1, DormantTurns = 1, Exhausted = true, NumTurnsInPlay = 1,
+                    Enchantments = ["EDR_840t1e1"]
                 }
             ];
             var nativeGame = Build(nativeReq);
             var crow = nativeGame.Player1.BoardZone.Single(card => card.Card.Id == "EDR_840t1");
             var hound = nativeGame.Player1.BoardZone.Single(card => card.Card.Id == "EDR_840t");
             var serpent = nativeGame.Player2.BoardZone.Single(card => card.Card.Id == "EDR_840t2");
+            var sleepingCrow = nativeGame.Player2.BoardZone.Single(card => card.Card.Id == "EDR_840t1");
             Assert(!crow.IsDormant && !crow.Untouchable && crow.AttackDamage == 3 && crow.Health == 3,
                 "already-awake Dreadseed Crow was re-slept by live snapshot sync");
             Assert(!hound.IsDormant && !hound.Untouchable && nativeGame.Player1.Hero.AttackDamage == 0,
@@ -580,12 +586,18 @@ internal static partial class TurnValueExperiment
                 "already-awake Dreadseed minions did not expose legal attack actions");
             Assert(serpent.IsDormant && serpent.Untouchable && DormantRules.TurnsRemaining(serpent) == 1,
                 "sleeping Dreadseed Serpent did not preserve its 1-turn remaining dormant timer");
+            Assert(sleepingCrow.IsDormant && sleepingCrow.Untouchable && DormantRules.TurnsRemaining(sleepingCrow) == 1,
+                "sleeping Dreadseed Crow was not restored as dormant");
             Assert(nativeGame.Process(EndTurnTask.Any(nativeGame.Player1))
                 && nativeGame.Process(EndTurnTask.Any(nativeGame.Player2)),
                 "could not advance through sleeping Dreadseed Serpent's turn");
             serpent = nativeGame.Player2.BoardZone.Single(card => card.Card.Id == "EDR_840t2");
             Assert(!serpent.IsDormant && !serpent.Untouchable,
                 "sleeping Dreadseed Serpent did not awaken after its 1 remaining turn");
+            sleepingCrow = nativeGame.Player2.BoardZone.Single(card => card.Card.Id == "EDR_840t1");
+            Assert(!sleepingCrow.IsDormant && !sleepingCrow.Untouchable && sleepingCrow.CantBeTargetedBySpells
+                && sleepingCrow[GameTag.CANT_BE_TARGETED_BY_HERO_POWERS] == 1,
+                "awakened Dreadseed Crow did not restore its printed Elusive");
         }
 
         void VerifyStoredTreantAndOldGodAlias()
